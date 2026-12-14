@@ -53,6 +53,8 @@ export const MODELS: {
 
 /** 各任务的默认训练参数 */
 const TASK_DEFAULTS: Record<Task, Partial<TrainConfig>> = {
+  semantic: {},
+  ocr: {},
   detect: { engine: "torchvision", model: "yolox_s", imgSize: 640, batch: 4, epochs: 50, lr: 0.01 },
   // 分割默认 YOLO11 分割（Ultralytics）：比 Mask R-CNN 快、准，批大小 0 表示按显存自动选
   segment: { engine: "ultralytics", model: "yolo11s-seg.pt", imgSize: 640, batch: 0, epochs: 100, lr: 0.01 },
@@ -70,6 +72,8 @@ const isMac = navigator.userAgent.includes("Mac");
  *  Mac（Apple 芯片）用 S。分割用 YOLO11 分割：4GB 以上或 Mac 用 S，否则 N */
 const recommendModel = (task: Task, gpuMem: number) =>
   ({
+    semantic: "",
+    ocr: "",
     detect: isMac ? "yolox_s" : gpuMem >= 8000 ? "yolox_m" : gpuMem >= 3800 ? "yolox_s" : "yolox_tiny",
     segment: isMac || gpuMem >= 3800 ? "ul:yolo11s-seg.pt" : "ul:yolo11n-seg.pt",
     pose: "keypointrcnn_r50",
@@ -630,6 +634,8 @@ export default function Train({ project }: { project: ProjectInfo }) {
   };
   const descText = (review
     ? {
+        semantic: "",
+        ocr: "",
         detect: t("用已标注和已审核的图片训练检测模型。"),
         segment: t("用已标注和已审核的图片训练实例分割模型。"),
         pose: t("用已标注和已审核的图片训练关键点模型。"),
@@ -637,6 +643,8 @@ export default function Train({ project }: { project: ProjectInfo }) {
         multilabel: t("用已标注和已审核的图片训练多标签分类模型（每个类别各自判断有没有）。"),
       }
     : {
+        semantic: "",
+        ocr: "",
         detect: t("用已标注的图片训练检测模型。"),
         segment: t("用已标注的图片训练实例分割模型。"),
         pose: t("用已标注的图片训练关键点模型。"),

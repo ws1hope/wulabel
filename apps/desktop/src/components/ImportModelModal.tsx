@@ -80,7 +80,7 @@ export default function ImportModelModal({ open: visible, onClose, onDone }: { o
         kptShape: info?.kptShape ?? null,
         useClasses: all ? null : use.filter((i) => i < classes.length),
       });
-      message.success(t("已导入，可以用它预标注、评估，或到部署页使用"));
+      message.success(t("已导入 ONNX 模型"));
       onDone(id);
       onClose();
     } catch (e) {
@@ -103,7 +103,7 @@ export default function ImportModelModal({ open: visible, onClose, onDone }: { o
       destroyOnHidden
     >
       <p className="muted" style={{ marginTop: 0 }}>
-        {t("在别处（比如 Ultralytics YOLO）训好的模型导出成 ONNX 后导进来，就能像训练出的模型一样预标注、评估、实时验证和部署。检测、分割、关键点、分类都支持，任务要和项目一致。")}
+        {t("选择与项目任务匹配的 ONNX 模型，并按模型输出顺序填写类别。首次使用会准备独立的推理环境。")}
       </p>
       <Button icon={<FolderOpenOutlined />} onClick={pick} loading={probing}>
         {path ? t("换一个模型") : t("选择 .onnx 文件")}

@@ -25,11 +25,11 @@ pub struct SplitSummary {
     pub unset: i64,
 }
 
-pub fn split_summary(p: &Project) -> AppResult<SplitSummary> {
+pub fn split_summary(p: &Project, batch: Option<i64>) -> AppResult<SplitSummary> {
     let conn = p.conn.lock();
     let mut s = SplitSummary { train: 0, val: 0, test: 0, unset: 0 };
-    let mut stmt = conn.prepare(&format!("SELECT split, COUNT(*) FROM images WHERE {TRAINABLE} GROUP BY split"))?;
-    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+    let mut stmt = conn.prepare(&format!("SELECT split, COUNT(*) FROM images WHERE {TRAINABLE} AND (?1 IS NULL OR batch = ?1) GROUP BY split"))?;
+    for row in stmt.query_map([batch], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
         let (k, n) = row?;
         match k.as_str() {
             "train" => s.train = n,
@@ -51,15 +51,15 @@ fn check_ratios(r: [f64; 3]) -> AppResult<[f64; 3]> {
 
 /// 给可训练的图分配训练/验证/测试集。all=false 时只分配还没划分的图（已划分的保持不变，保证可复现）。
 /// 按图片哈希排序打乱，同样的数据每次结果一样。
-pub fn assign_splits(p: &Project, ratios: [f64; 3], all: bool) -> AppResult<SplitSummary> {
+pub fn assign_splits(p: &Project, ratios: [f64; 3], all: bool, batch: Option<i64>) -> AppResult<SplitSummary> {
     let r = check_ratios(ratios)?;
     {
         let mut conn = p.conn.lock();
         let tx = conn.transaction()?;
         let cond = if all { TRAINABLE.to_string() } else { format!("{TRAINABLE} AND split = 'unset'") };
         let ids: Vec<i64> = {
-            let mut stmt = tx.prepare(&format!("SELECT id FROM images WHERE {cond} ORDER BY hash"))?;
-            let v = stmt.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            let mut stmt = tx.prepare(&format!("SELECT id FROM images WHERE {cond} AND (?1 IS NULL OR batch = ?1) ORDER BY hash"))?;
+            let v = stmt.query_map([batch], |row| row.get(0))?.collect::<Result<_, _>>()?;
             v
         };
         let n = ids.len();
@@ -77,7 +77,7 @@ pub fn assign_splits(p: &Project, ratios: [f64; 3], all: bool) -> AppResult<Spli
         }
         tx.commit()?;
     }
-    split_summary(p)
+    split_summary(p, batch)
 }
 
 /// 某个划分里的可训练图（训练页「查看和调整」用）。split 为 "unset" 时列出还没划分的
@@ -120,7 +120,7 @@ pub fn set_split(p: &Project, ids: &[i64], split: &str) -> AppResult<SplitSummar
         }
         tx.commit()?;
     }
-    split_summary(p)
+    split_summary(p, None)
 }
 
 // ---------- 导出 ----------
@@ -128,6 +128,10 @@ pub fn set_split(p: &Project, ids: &[i64], split: &str) -> AppResult<SplitSummar
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
+    Mask,
+    Ocr,
+    #[serde(rename = "ocr-rec")]
+    OcrRecognition,
     Yolo,
     Coco,
     Voc,
@@ -138,6 +142,8 @@ pub enum Format {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportOptions {
+    #[serde(default)]
+    pub batch: Option<i64>,
     pub format: Format,
     pub out_dir: PathBuf,
     /// 只导出已审核的图
@@ -240,7 +246,7 @@ fn box_to_poly(x: f64, y: f64, w: f64, h: f64) -> Vec<f64> {
 }
 
 /// 读出要导出的图和框。类别序号按类别列表顺序从 0 开始。
-pub fn collect(p: &Project, only_reviewed: bool) -> AppResult<(Vec<String>, Vec<ExportImage>)> {
+fn collect(p: &Project, only_reviewed: bool, batch: Option<i64>) -> AppResult<(Vec<String>, Vec<ExportImage>)> {
     let conn = p.conn.lock();
     let mut labels: Vec<(i64, String)> = Vec::new();
     {
@@ -256,8 +262,8 @@ pub fn collect(p: &Project, only_reviewed: bool) -> AppResult<(Vec<String>, Vec<
     let cond = if only_reviewed { "status = 'reviewed'" } else { TRAINABLE };
     let mut images = Vec::new();
     {
-        let mut stmt = conn.prepare(&format!("SELECT id, path, width, height, split FROM images WHERE {cond} ORDER BY id"))?;
-        let rows = stmt.query_map([], |r| {
+        let mut stmt = conn.prepare(&format!("SELECT id, path, width, height, split FROM images WHERE {cond} AND (?1 IS NULL OR batch = ?1) ORDER BY id"))?;
+        let rows = stmt.query_map([batch], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?))
         })?;
         for row in rows {
@@ -331,13 +337,12 @@ pub fn push_annotation(im: &mut ExportImage, cls: usize, kind: &str, data: &str)
     }
 }
 
-/// 不同文件夹里的同名图片，导出时加上 id 区分
+/// YOLO 标签以图片去掉扩展名后的名字索引，a.jpg 与 a.png 也需要区分。
 pub fn dedupe_names(images: &mut [ExportImage]) {
     let mut seen = HashSet::new();
-    for im in images.iter_mut() {
-        if !seen.insert(im.file_name.to_lowercase()) {
+    for im in images {
+        while !seen.insert(Path::new(&im.file_name).file_stem().unwrap_or_default().to_string_lossy().to_lowercase()) {
             im.file_name = format!("{}_{}", im.id, im.file_name);
-            seen.insert(im.file_name.to_lowercase());
         }
     }
 }
@@ -361,7 +366,7 @@ fn put(files: &mut Vec<(PathBuf, i64)>, src: &Path, dst: PathBuf, id: i64, copy:
     Ok(())
 }
 
-fn prepare_out(out: &Path) -> AppResult<()> {
+pub(crate) fn prepare_out(out: &Path) -> AppResult<()> {
     if out.exists() && fs::read_dir(out)?.next().is_some() {
         return Err(msg(t!("导出目录不为空：{path}", path = out.display())));
     }
@@ -378,6 +383,9 @@ fn yaml_quote(s: &str) -> String {
 }
 
 fn check_format(p: &Project, f: Format) -> AppResult<()> {
+    if crate::annotation_tasks::is_special(&p.meta.task) || matches!(f, Format::Mask | Format::Ocr | Format::OcrRecognition) {
+        return Err(msg(t!("导出格式与项目任务不匹配")));
+    }
     let classify = crate::project::is_classify(&p.meta.task);
     if classify && f != Format::Cls {
         return Err(msg(t!("图像分类项目请导出为「分类文件夹」格式")));
@@ -390,10 +398,13 @@ fn check_format(p: &Project, f: Format) -> AppResult<()> {
 
 /// 导出当前数据
 pub fn export(p: &Project, opts: &ExportOptions, progress: &dyn Fn(usize, usize)) -> AppResult<ExportResult> {
+    if crate::annotation_tasks::is_special(&p.meta.task) {
+        return crate::annotation_tasks::export(p, opts, progress);
+    }
     check_format(p, opts.format)?;
     // 还没划分的图先按比例划分，并记到库里，下次导出结果一致
-    assign_splits(p, opts.ratios, false)?;
-    let (classes, images) = collect(p, opts.only_reviewed)?;
+    assign_splits(p, opts.ratios, false, opts.batch)?;
+    let (classes, images) = collect(p, opts.only_reviewed, opts.batch)?;
     write(p, opts, classes, images, progress)
 }
 
@@ -479,6 +490,7 @@ fn write(
     let used: Vec<&str> = SPLITS.iter().copied().filter(|s| images.iter().any(|im| split_of(im) == *s)).collect();
 
     match opts.format {
+        Format::Mask | Format::Ocr | Format::OcrRecognition => return Err(msg(t!("导出格式与项目任务不匹配"))),
         Format::Yolo => {
             for s in &used {
                 fs::create_dir_all(out.join("images").join(s))?;
@@ -757,16 +769,16 @@ pub mod tests {
     fn split_is_stable_and_partial() {
         let base = temp("split");
         let p = sample(&base);
-        let s = assign_splits(&p, [0.75, 0.25, 0.0], false).unwrap();
+        let s = assign_splits(&p, [0.75, 0.25, 0.0], false, None).unwrap();
         assert_eq!((s.train, s.val, s.test, s.unset), (6, 2, 0, 0));
         // 再标两张：只给新图分配，旧的不变
         let before: Vec<String> = (1..=8).map(|i| split_of_id(&p, i)).collect();
         annotations::save(&p, 9, &[bbox(1, 0.0, 0.0, 5.0, 5.0)]).unwrap();
-        let s2 = assign_splits(&p, [0.5, 0.5, 0.0], false).unwrap();
+        let s2 = assign_splits(&p, [0.5, 0.5, 0.0], false, None).unwrap();
         assert_eq!(s2.unset, 0);
         let after: Vec<String> = (1..=8).map(|i| split_of_id(&p, i)).collect();
         assert_eq!(before, after);
-        assert!(assign_splits(&p, [0.0, 1.0, 0.0], true).is_err());
+        assert!(assign_splits(&p, [0.0, 1.0, 0.0], true, None).is_err());
         drop(p);
         let _ = fs::remove_dir_all(base);
     }
@@ -779,7 +791,7 @@ pub mod tests {
         let un = list_split(&p, "unset", 0, 100).unwrap();
         assert_eq!(un.total, 8);
         assert!(un.items.iter().all(|i| i.id <= 8));
-        assign_splits(&p, [0.75, 0.25, 0.0], false).unwrap();
+        assign_splits(&p, [0.75, 0.25, 0.0], false, None).unwrap();
         let val = list_split(&p, "val", 0, 100).unwrap();
         assert_eq!(val.total, 2);
         // 验证集的图移到测试集；没标注的图（9、10）不会被移动
@@ -804,7 +816,7 @@ pub mod tests {
         let p = sample(&base);
         for fmt in [Format::Yolo, Format::Coco, Format::Voc] {
             let out = base.join(format!("{fmt:?}"));
-            let r = export(&p, &ExportOptions { format: fmt, out_dir: out.clone(), only_reviewed: false, ratios: [0.75, 0.25, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).unwrap();
+            let r = export(&p, &ExportOptions { batch: None, format: fmt, out_dir: out.clone(), only_reviewed: false, ratios: [0.75, 0.25, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).unwrap();
             assert_eq!((r.images, r.boxes, r.train, r.val), (8, 16, 6, 2));
             match fmt {
                 Format::Yolo => {
@@ -830,12 +842,12 @@ pub mod tests {
                     assert!(xml.contains("<name>person &amp; &lt;kid&gt;</name>") && xml.contains("<xmax>30</xmax>"));
                     assert!(out.join("ImageSets/Main/val.txt").exists());
                 }
-                Format::Cls => unreachable!(),
+                Format::Cls | Format::Mask | Format::Ocr | Format::OcrRecognition => unreachable!(),
             }
             // 目录不为空时拒绝导出
-            assert!(export(&p, &ExportOptions { format: fmt, out_dir: out, only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).is_err());
+            assert!(export(&p, &ExportOptions { batch: None, format: fmt, out_dir: out, only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).is_err());
         }
-        assert!(collect(&p, true).is_err(), "没有已审核的图");
+        assert!(collect(&p, true, None).is_err(), "没有已审核的图");
         drop(p);
         let _ = fs::remove_dir_all(base);
     }
@@ -856,7 +868,7 @@ pub mod tests {
         annotations::save(&p, 2, &[tag(b.id)]).unwrap();
         annotations::save(&p, 3, &[tag(a.id)]).unwrap();
         let out = base.join("out");
-        let r = export(&p, &ExportOptions { format: Format::Cls, out_dir: out.clone(), only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).unwrap();
+        let r = export(&p, &ExportOptions { batch: None, format: Format::Cls, out_dir: out.clone(), only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).unwrap();
         // 没打标签的第 4 张不导出
         assert_eq!((r.images, r.tags), (3, 3));
         let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(out.join("annotations/train.json")).unwrap()).unwrap();
@@ -865,10 +877,10 @@ pub mod tests {
         assert_eq!(im1["labels"], serde_json::json!([0, 1]));
         assert!(out.join(im1["file"].as_str().unwrap()).exists());
         assert!(im1["file"].as_str().unwrap().starts_with("train/images/"));
-        assert!(export(&p, &ExportOptions { format: Format::Coco, out_dir: base.join("o2"), only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).is_err());
+        assert!(export(&p, &ExportOptions { batch: None, format: Format::Coco, out_dir: base.join("o2"), only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).is_err());
         // 跳过 dust：第 3 张只有 dust，没有类别标签了不导出；第 1 张只剩 scratch，序号变成 0
         let out = base.join("o3");
-        let r = export(&p, &ExportOptions { format: Format::Cls, out_dir: out.clone(), only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: vec!["dust".into()] }, &|_, _| {}).unwrap();
+        let r = export(&p, &ExportOptions { batch: None, format: Format::Cls, out_dir: out.clone(), only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: vec!["dust".into()] }, &|_, _| {}).unwrap();
         assert_eq!(r.classes, vec!["scratch".to_string()]);
         assert_eq!(r.images, 2);
         let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(out.join("annotations/train.json")).unwrap()).unwrap();
@@ -882,7 +894,7 @@ pub mod tests {
     fn skip_classes_export() {
         let base = temp("skip");
         let p = sample(&base);
-        let opts = |out: PathBuf, skip: Vec<String>| ExportOptions { format: Format::Yolo, out_dir: out, only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: skip };
+        let opts = |out: PathBuf, skip: Vec<String>| ExportOptions { batch: None, format: Format::Yolo, out_dir: out, only_reviewed: false, ratios: [1.0, 0.0, 0.0], copy_files: false, skip_classes: skip };
         // 跳过 car：图照样导出（car 当背景），只剩 person 一个类别，序号是 0
         let out = base.join("o1");
         let r = export(&p, &opts(out.clone(), vec!["car".into()]), &|_, _| {}).unwrap();

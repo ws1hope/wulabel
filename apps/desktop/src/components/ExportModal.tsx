@@ -3,14 +3,20 @@ import { App, Button, Checkbox, Form, Input, InputNumber, Modal, Progress, Radio
 import { FolderOpenOutlined } from "@ant-design/icons";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
-import { AnonymizeConfig, api, DatasetFormat, errText, ExportResult, isClsTask, ImportProgress, ProjectInfo, SplitSummary, Task, VersionInfo } from "../api";
+import { AnonymizeConfig, api, DatasetFormat, errText, ExportResult, isClsTask, isSpecialTask, ImportBatch, ImportProgress, ProjectInfo, SplitSummary, Task, VersionInfo } from "../api";
 import { prefs, useReview } from "../store";
 import { t } from "../i18n";
+import ProjectBatchSelect, { projectBatchName } from "./ProjectBatchSelect";
 import AnonymizeOptions from "./AnonymizeOptions";
 import { balancePct, ratioNote, savedRatios } from "./SplitModal";
 
 /** 各任务能导出的格式 */
 const FORMATS: Record<Task, { value: DatasetFormat; name: string; desc: string }[]> = {
+  semantic: [{ value: "mask", name: t("类别掩膜 PNG"), desc: "images/ + masks/ + classes.json" }],
+  ocr: [
+    { value: "ocr-rec", name: t("PaddleOCR 文字识别"), desc: "train/ + val/ + train.txt + val.txt" },
+    { value: "ocr", name: t("PaddleOCR 文字定位"), desc: "images/ + train/Label.txt + val/Label.txt" },
+  ],
   detect: [
     { value: "yolo", name: "YOLO", desc: t("images + labels + data.yaml，Ultralytics 等直接可用") },
     { value: "coco", name: "COCO", desc: t("annotations/instances_*.json，通用格式") },
@@ -30,8 +36,14 @@ const FORMATS: Record<Task, { value: DatasetFormat; name: string; desc: string }
   multilabel: [{ value: "cls", name: t("多标签清单"), desc: t("train/images/图片.jpg + annotations/train.json（每张图的 labels 列表）") }],
 };
 
-const summaryText = (task: Task, r: ExportResult) =>
-  isClsTask(task)
+const summaryText = (task: Task, format: DatasetFormat, r: ExportResult) =>
+  format === "ocr-rec"
+    ? t("{images} 张文字裁剪图", { images: r.images })
+    : task === "semantic"
+    ? t("{images} 张图片、{classes} 个类别", { images: r.images, classes: r.classes.length })
+    : task === "ocr"
+      ? t("{images} 张图片、{boxes} 个文字框", { images: r.images, boxes: r.boxes })
+      : isClsTask(task)
     ? t("{images} 张图片、{classes} 个类别", { images: r.images, classes: r.classes.length })
     : task === "segment"
       ? r.boxes
@@ -53,26 +65,42 @@ export default function ExportModal({
   open: visible,
   onClose,
   version = null,
+  batches = [],
+  activeBatch = null,
 }: {
   project: ProjectInfo;
   open: boolean;
   onClose: () => void;
   version?: VersionInfo | null;
+  batches?: ImportBatch[];
+  activeBatch?: number | null;
 }) {
   const { message, modal } = App.useApp();
   const formats = FORMATS[project.task];
+  const formatKey = project.task === "ocr" ? "exportFormat.ocr" : "exportFormat";
   const [format, setFormat] = useState<DatasetFormat>(() => {
-    const saved = prefs.get("exportFormat", "yolo") as DatasetFormat;
+    const saved = prefs.get(formatKey, formats[0].value) as DatasetFormat;
     return formats.some((f) => f.value === saved) ? saved : formats[0].value;
   });
   const [onlyReviewed, setOnlyReviewed] = useState(false);
   const review = useReview();
-  // 默认用训练页「查看和调整」里记下的比例，导出的划分和训练时一样
-  const pctOf = () => savedRatios(project.task).map((x) => Math.round(x * 100)) as [number, number, number];
+  const ratioKey = `exportRatios.${project.task}`;
+  const pctOf = (): [number, number, number] => {
+    const saved = prefs.get(ratioKey, "").split(",").filter(Boolean).map(Number);
+    if (saved.length === 3 && saved.every((n) => Number.isInteger(n) && n >= 0)
+      && saved[0] > 0 && saved.reduce((a, b) => a + b) === 100) {
+      return [saved[0], saved[1], saved[2]];
+    }
+    return savedRatios(project.task).map((x) => Math.round(x * 100)) as [number, number, number];
+  };
   const [ratios, setRatios] = useState<[number, number, number]>(pctOf);
   const note = ratioNote(ratios);
-  const [parent, setParent] = useState(prefs.get("exportParent", ""));
+  const [parent, setParent] = useState(project.path);
   const [name, setName] = useState("");
+  const [batchChoice, setBatchChoice] = useState<number | null | undefined>(undefined);
+  const batch = version ? null : batchChoice === undefined ? activeBatch : batchChoice;
+  const selectedBatch = batches.find((entry) => entry.batch === batch);
+  const scopeName = selectedBatch ? projectBatchName(selectedBatch) : "";
   const [summary, setSummary] = useState<SplitSummary | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [anonymize, setAnonymize] = useState<AnonymizeConfig | null>(null);
@@ -81,19 +109,33 @@ export default function ExportModal({
   const nameEdited = useRef(false);
 
   useEffect(() => {
+    if (visible) setParent(project.path);
+    else setBatchChoice(undefined);
+  }, [visible, project.path]);
+
+  useEffect(() => {
     if (!visible) return;
     nameEdited.current = false;
-    setRatios(pctOf()); // 每次打开都重新读，训练页刚改过比例也能跟上
+    setRatios(pctOf());
   }, [visible]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!visible) return;
     if (!nameEdited.current) {
-      const tag = version ? `${version.name}_` : "";
+      const tag = version ? `${version.name}_` : scopeName ? `${scopeName}_` : "";
       setName(`${project.name}_${tag}${format}_${stamp()}`.replace(/[\\/:*?"<>|]/g, "_"));
     }
-    api.splitSummary().then(setSummary).catch(() => {});
-  }, [visible, project.name, format, version]);
+  }, [visible, project.name, format, version, scopeName]);
+
+  useEffect(() => {
+    if (!visible || version) return;
+    let active = true;
+    setSummary(null);
+    api.splitSummary(batch).then((data) => {
+      if (active) setSummary(data);
+    }).catch((e) => { if (active) message.error(errText(e)); });
+    return () => { active = false; };
+  }, [visible, version, batch, message]);
 
   const total = summary ? summary.train + summary.val + summary.test + summary.unset : 0;
   const sep = parent.includes("\\") ? "\\" : "/";
@@ -102,13 +144,13 @@ export default function ExportModal({
 
   const resplit = () => {
     modal.confirm({
-      title: t("按当前比例重新划分全部图片？"),
-      content: t("已有的训练/验证/测试划分会被打乱重排。之前训练的结果将和新划分不可直接比较。"),
+      title: batch == null ? t("按当前比例重新划分全部图片？") : t("重新划分当前子项目的图片？"),
+      content: t("已有的训练、验证和测试集划分会重新分配。"),
       okText: t("重新划分"),
       cancelText: t("取消"),
       onOk: async () => {
         try {
-          setSummary(await api.assignSplits(r(), true));
+          setSummary(await api.assignSplits(r(), true, batch));
           message.success(t("已重新划分"));
         } catch (e) {
           message.error(errText(e));
@@ -135,16 +177,16 @@ export default function ExportModal({
     const un = await listen<ImportProgress>("export-progress", (e) => setProgress(e.payload));
     const unLog = await listen<string>("export-log", (e) => setStage(e.payload));
     try {
-      const options = { format, outDir, onlyReviewed: review && onlyReviewed, ratios: r() };
+      const options = { format, outDir, onlyReviewed: review && onlyReviewed, ratios: r(), batch };
       const res = version ? await api.exportVersion(version.id, options, anonymize) : await api.exportDataset(options, anonymize);
-      prefs.set("exportFormat", format);
-      prefs.set("exportParent", parent);
+      prefs.set(formatKey, format);
+      if (!version) prefs.set(ratioKey, ratios.join(","));
       onClose();
       modal.success({
         title: t("导出完成"),
         content: (
           <div>
-            <div>{summaryText(project.task, res)}</div>
+            <div>{summaryText(project.task, format, res)}</div>
             <div className="muted">
               {t("训练 {train} · 验证 {val} · 测试 {test}", { train: res.train, val: res.val, test: res.test })}
             </div>
@@ -180,6 +222,11 @@ export default function ExportModal({
       destroyOnHidden
     >
       <Form layout="vertical" style={{ marginTop: 12 }}>
+        {!version && batches.length > 0 && (
+          <Form.Item label={t("子项目")}>
+            <ProjectBatchSelect batches={batches} value={batch} onChange={setBatchChoice} disabled={!!progress} />
+          </Form.Item>
+        )}
         <Form.Item label={t("格式")}>
           <Radio.Group value={format} onChange={(e) => setFormat(e.target.value)}>
             <Space direction="vertical">
@@ -194,7 +241,9 @@ export default function ExportModal({
         <Form.Item
           label={t("范围")}
           extra={
-            isClsTask(project.task)
+            format === "ocr-rec"
+              ? t("每个已确认且有文字的框导出为一张 JPG。同一原图的裁剪图分到同一个集合。")
+              : isClsTask(project.task)
               ? t("未标注和已跳过的图片不导出；没打类别的图片不导出。")
               : review
                 ? t("未标注和已跳过的图片不导出；已审核但没有标注的图片会作为负样本导出。")
@@ -230,7 +279,7 @@ export default function ExportModal({
                 {summary.unset > 0 && t(" · 未划分 {n}（导出时按上面的比例分配）", { n: summary.unset })}
                 {total > 0 && (
                   <Button type="link" size="small" onClick={resplit}>
-                    {t("全部重新划分")}
+                    {batch == null ? t("全部重新划分") : t("重新划分子项目")}
                   </Button>
                 )}
               </span>
@@ -276,9 +325,9 @@ export default function ExportModal({
             addonBefore={t("文件夹名")}
           />
         </Form.Item>
-        <Form.Item label={t("打码")}>
+        {!isSpecialTask(project.task) && <Form.Item label={t("打码")}>
           <AnonymizeOptions task={project.task} value={anonymize} onChange={setAnonymize} />
-        </Form.Item>
+        </Form.Item>}
       </Form>
       {progress && (
         <>

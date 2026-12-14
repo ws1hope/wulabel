@@ -104,6 +104,23 @@
 
 需要 Node.js 22+、Rust（stable）；Windows 上还需要 Visual Studio C++ 生成工具和 WebView2。
 
+macOS 可在仓库根目录双击 `Start-Wulabel-Dev.command`，也可以在终端运行 `./Start-Wulabel-Dev.command`。它会从当前源码启动开发窗口，前端保存后会热更新，Rust 源码修改后会重新编译。停止开发服务可在启动它的终端按 `Ctrl+C`。
+
+### 标注和数据集导出
+
+新建项目后，在「数据」页导入图片，在「标注」页手工标注或用 ONNX 预标注。首次使用 ONNX 时，软件会准备推理环境，所需依赖为 ONNX Runtime、OpenCV、Pillow、NumPy 和 PyYAML。
+
+| 任务 | 预标注和编辑 | 数据集 |
+|---|---|---|
+| 目标检测 | 导入检测 ONNX，编辑目标框 | YOLO 检测、COCO、VOC |
+| 实例分割 | 导入实例分割 ONNX，编辑每个实例的多边形 | YOLO-seg、COCO |
+| 语义分割 | 配置模型类别和归一化，使用画笔或橡皮擦修正掩膜 | 原图、同尺寸的 8 位类别索引 PNG、`classes.json` |
+| OCR | 配置 CTC 识别模型、字符字典和可选 DB 定位模型，编辑四点框、识别文字和难例标记 | PaddleOCR 识别裁剪图及文本清单，也可导入和导出定位格式 `Label.txt` |
+
+- 语义分割 ONNX 接受 RGB 浮点 NCHW 输入，首个输出为 `[1,C,H,W]` 类别分数或 `[1,H,W]` 整数类别图。类别索引 0 是背景。可在标注页导入与当前图片同尺寸的 8 位灰度索引 PNG。
+- OCR 可以直接使用识别模型做整图识别。使用项目旁的 `Source/ocr6.onnx` 时，选择配套的 `ocr6.yaml`，动态输入高度设为 48、宽度设为 320。识别数据集把每个有文字的框裁成一张 JPG，写入 `train/`、`val/` 和对应的 `train.txt`、`val.txt`。有测试样本时也生成 `test/` 和 `test.txt`。每行包含相对于导出根目录的图片路径、一个 Tab 和识别文字。裁剪图沿用原图文件名的主体和 `.jpg` 扩展名，多框时加 `__box_1` 等后缀。同一原图的所有文字框保留在同一集合。
+- 在「数据 → 导出数据集」设置划分比例，默认训练、验证、测试为 80%、20%、0%。已有划分保留，未划分的已确认图片自动分配。
+
 ```bash
 cd apps/desktop
 npm install

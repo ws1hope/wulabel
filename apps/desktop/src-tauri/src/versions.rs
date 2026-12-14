@@ -75,7 +75,7 @@ pub struct RestoreResult {
 
 /// 把当前可训练的图片和标注存成一个新版本。还没划分训练/验证/测试的图先按 ratios 划分，版本里的划分就固定下来了
 pub fn create(p: &Project, name: &str, note: &str, ratios: [f64; 3]) -> AppResult<VersionInfo> {
-    dataset::assign_splits(p, ratios, false)?;
+    dataset::assign_splits(p, ratios, false, None)?;
     let vid = {
         let mut conn = p.conn.lock();
         let tx = conn.transaction()?;

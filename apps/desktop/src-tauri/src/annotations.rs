@@ -9,7 +9,7 @@ use crate::project::Project;
 use crate::t;
 
 const STATUSES: [&str; 4] = ["todo", "labeled", "reviewed", "skipped"];
-const TYPES: [&str; 5] = ["bbox", "polygon", "mask", "keypoints", "tag"];
+const TYPES: [&str; 6] = ["bbox", "polygon", "mask", "keypoints", "tag", "ocr"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +43,12 @@ pub struct ImageAnnotations {
 fn validate(a: &Annotation, w: u32, h: u32) -> AppResult<()> {
     if !TYPES.contains(&a.kind.as_str()) {
         return Err(msg(t!("不支持的标注类型：{kind}", kind = a.kind)));
+    }
+    if a.kind == "mask" {
+        crate::annotation_tasks::mask(&a.data, w, h)?;
+    }
+    if a.kind == "ocr" {
+        crate::annotation_tasks::text_region(&a.data, w, h)?;
     }
     if a.kind == "bbox" {
         let v: Vec<f64> = serde_json::from_value(a.data.clone()).map_err(|_| msg(t!("矩形框数据格式不对")))?;
@@ -120,6 +126,18 @@ pub fn load(p: &Project, image_id: i64) -> AppResult<ImageAnnotations> {
 
 /// 整图保存：替换这张图的全部标注，并按有无人工标注更新状态。返回新状态。
 pub fn save(p: &Project, image_id: i64, anns: &[Annotation]) -> AppResult<String> {
+    save_inner(p, image_id, anns, false)
+}
+
+/// Explicit OCR confirmation also persists deliberately empty annotations.
+pub fn confirm_ocr(p: &Project, image_id: i64, anns: &[Annotation]) -> AppResult<String> {
+    if p.meta.task != "ocr" || anns.iter().any(|a| a.kind != "ocr" || a.source != "manual") {
+        return Err(msg(t!("项目任务与标注不匹配")));
+    }
+    save_inner(p, image_id, anns, true)
+}
+
+fn save_inner(p: &Project, image_id: i64, anns: &[Annotation], confirmed: bool) -> AppResult<String> {
     let mut conn = p.conn.lock();
     let (w, h): (u32, u32) = conn
         .query_row("SELECT width, height FROM images WHERE id = ?1", [image_id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -155,11 +173,12 @@ pub fn save(p: &Project, image_id: i64, anns: &[Annotation]) -> AppResult<String
     let human = pruned || anns.iter().any(|a| !matches!(a.source.as_str(), "model" | "text" | "ai"));
     tx.execute(
         "UPDATE images SET status = CASE
+            WHEN ?4 AND status IN ('todo', 'labeled') THEN 'labeled'
             WHEN ?2 > 0 AND ?3 AND status = 'todo' THEN 'labeled'
             WHEN ?2 = 0 AND status = 'labeled' THEN 'todo'
             ELSE status END
          WHERE id = ?1",
-        params![image_id, anns.len() as i64, human],
+        params![image_id, anns.len() as i64, human, confirmed],
     )?;
     let status: String = tx.query_row("SELECT status FROM images WHERE id = ?1", [image_id], |r| r.get(0))?;
     tx.commit()?;

@@ -346,7 +346,7 @@ pub fn evaluate_run(
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    let opts = ExportOptions { format, out_dir: ds.clone(), only_reviewed: false, ratios: [0.8, 0.2, 0.0], copy_files: false, skip_classes };
+    let opts = ExportOptions { batch: None, format, out_dir: ds.clone(), only_reviewed: false, ratios: [0.8, 0.2, 0.0], copy_files: false, skip_classes };
     let res = dataset::export(p, &opts, &|done, total| progress("export", done, total))?;
     progress("load", 0, 0);
     let cfg = serde_json::json!({ "dataset": ds, "out": dir, "weights": weights, "classes": res.classes });

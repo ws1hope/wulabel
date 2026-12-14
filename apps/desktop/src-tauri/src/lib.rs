@@ -1,5 +1,6 @@
 mod ai;
 mod annotations;
+mod annotation_tasks;
 mod assist;
 mod batch;
 mod batch_report;
@@ -103,6 +104,12 @@ pub fn run() {
             commands::keypoint_template,
             commands::save_keypoint_template,
             commands::inspect_onnx,
+            commands::annotation_model,
+            commands::ocr_review_items,
+            commands::confirm_ocr_image,
+            commands::save_annotation_model,
+            commands::predict_annotations,
+            commands::read_semantic_mask,
             commands::import_onnx,
             commands::update_external,
             commands::evaluate_run,
@@ -136,6 +143,7 @@ pub fn run() {
             commands::delete_images,
             commands::list_image_ids,
             commands::list_import_batches,
+            commands::rename_import_batch,
             commands::export_images,
             commands::load_annotations,
             commands::save_annotations,

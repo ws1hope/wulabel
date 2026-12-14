@@ -12,15 +12,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw
 from torchvision.transforms import functional as F
 
-
-def load_image(path: Path) -> Image.Image:
-    # 按 EXIF 摆正，和桌面端记录的宽高一致
-    img = Image.open(path)
-    img = ImageOps.exif_transpose(img)
-    return img.convert("RGB")
+from .image_io import load_image
 
 
 def _rasterize(seg, bbox, w: int, h: int) -> np.ndarray:

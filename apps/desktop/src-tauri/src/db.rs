@@ -195,6 +195,15 @@ fn migrate(conn: &Connection) -> AppResult<()> {
              COMMIT;",
         )?;
     }
+    if version < 8 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE import_batches (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);
+             INSERT INTO import_batches(id) SELECT DISTINCT batch FROM images;
+             PRAGMA user_version = 8;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 

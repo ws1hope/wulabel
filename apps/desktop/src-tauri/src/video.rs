@@ -48,6 +48,7 @@ pub fn collect(paths: &[PathBuf]) -> Vec<PathBuf> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtractResult {
+    pub batch: Option<i64>,
     pub videos: usize,
     pub frames: usize,
     pub added: usize,
@@ -135,6 +136,7 @@ pub fn extract(
         let _ = fs::remove_dir_all(&frame_dir);
         if stopped {
             return Ok(ExtractResult {
+                batch: None,
                 videos: videos.len(),
                 frames: 0,
                 added: 0,
@@ -153,6 +155,7 @@ pub fn extract(
     let imp = imp?;
 
     Ok(ExtractResult {
+        batch: imp.batch,
         videos: videos.len(),
         frames: frame_count,
         added: imp.added,
@@ -572,6 +575,7 @@ pub fn extract_stream(
     extractor.set(Some(child.clone()));
 
     let mut res = ExtractResult {
+        batch: None,
         videos: 1,
         frames: 0,
         added: 0,
@@ -603,6 +607,7 @@ pub fn extract_stream(
             project.conn.lock().query_row("SELECT COALESCE(MAX(id), 0) FROM images", [], |r| r.get(0)).unwrap_or(0);
         match images::import_batch(project, &new_files, false, Some(batch), &|_, _| {}) {
             Ok((r, map)) => {
+                res.batch = r.batch.or(res.batch);
                 res.added += r.added;
                 res.duplicated += r.duplicated;
                 res.failed.extend(r.failed);

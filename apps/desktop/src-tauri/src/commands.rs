@@ -260,6 +260,45 @@ pub async fn extract_stream(
 // ---------- 外部模型、重新评估、误报测试 ----------
 
 #[tauri::command]
+pub async fn annotation_model(state: State<'_, AppState>) -> AppResult<Option<crate::annotation_tasks::Model>> {
+    crate::annotation_tasks::model(&*state.current()?)
+}
+
+#[tauri::command]
+pub async fn ocr_review_items(state: State<'_, AppState>, batch: Option<i64>) -> AppResult<Vec<crate::annotation_tasks::OcrReviewItem>> {
+    let project = state.current()?;
+    tauri::async_runtime::spawn_blocking(move || crate::annotation_tasks::ocr_review_items(&project, batch))
+        .await.map_err(|e| msg(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn confirm_ocr_image(state: State<'_, AppState>, image_id: i64, annotations: Vec<crate::annotations::Annotation>) -> AppResult<String> {
+    crate::annotations::confirm_ocr(&*state.current()?, image_id, &annotations)
+}
+
+#[tauri::command]
+pub async fn save_annotation_model(state: State<'_, AppState>, model: crate::annotation_tasks::Model) -> AppResult<()> {
+    crate::annotation_tasks::save_model(&*state.current()?, &model)
+}
+
+#[tauri::command]
+pub async fn read_semantic_mask(state: State<'_, AppState>, image_id: i64, path: String) -> AppResult<crate::annotations::Annotation> {
+    let project = state.current()?;
+    tauri::async_runtime::spawn_blocking(move || crate::annotation_tasks::import_mask(&project, image_id, std::path::Path::new(&path)))
+        .await.map_err(|e| msg(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn predict_annotations(app: AppHandle, state: State<'_, AppState>, image_id: Option<i64>, batch: Option<i64>) -> AppResult<crate::annotation_tasks::Prediction> {
+    let project = state.current()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _busy = BusyGuard::new(&BUSY_PRELABEL);
+        let progress = progress_emitter(app.clone(), "prelabel-progress");
+        crate::annotation_tasks::predict(&project, &app.state::<Runtime>(), image_id, batch, &progress)
+    }).await.map_err(|e| msg(e.to_string()))?
+}
+
+#[tauri::command]
 pub async fn inspect_onnx(app: AppHandle, path: String) -> AppResult<serde_json::Value> {
     tauri::async_runtime::spawn_blocking(move || evaltools::inspect_onnx(&app.state::<Runtime>(), &path))
         .await
@@ -747,13 +786,13 @@ pub async fn text_detect(app: AppHandle, state: State<'_, AppState>, image_id: i
 }
 
 #[tauri::command]
-pub async fn text_prelabel_all(app: AppHandle, state: State<'_, AppState>, conf: f64) -> AppResult<PrelabelResult> {
+pub async fn text_prelabel_all(app: AppHandle, state: State<'_, AppState>, conf: f64, batch: Option<i64>) -> AppResult<PrelabelResult> {
     let project = state.current()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = BusyGuard::new(&BUSY_PRELABEL);
         let log = assist_log(&app);
         let progress = progress_emitter(app.clone(), "prelabel-progress");
-        assist::text_prelabel_all(&project, &app.state::<Runtime>(), &app.state::<Predictor>(), conf, &progress, &log)
+        assist::text_prelabel_all(&project, &app.state::<Runtime>(), &app.state::<Predictor>(), conf, batch, &progress, &log)
     })
     .await
     .map_err(|e| msg(t!("预标注异常：{e}", e = e)))?
@@ -778,25 +817,25 @@ pub async fn ai_detect(app: AppHandle, state: State<'_, AppState>, image_id: i64
 }
 
 #[tauri::command]
-pub async fn ai_prelabel_all(app: AppHandle, state: State<'_, AppState>, model: String, conf: f64) -> AppResult<PrelabelResult> {
+pub async fn ai_prelabel_all(app: AppHandle, state: State<'_, AppState>, model: String, conf: f64, batch: Option<i64>) -> AppResult<PrelabelResult> {
     let project = state.current()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = BusyGuard::new(&BUSY_PRELABEL);
         let log = assist_log(&app);
         let progress = progress_emitter(app.clone(), "prelabel-progress");
-        ai::prelabel_all(&project, &app.state::<Runtime>(), &app.state::<Predictor>(), &model, conf, &progress, &log)
+        ai::prelabel_all(&project, &app.state::<Runtime>(), &app.state::<Predictor>(), &model, conf, batch, &progress, &log)
     })
     .await
     .map_err(|e| msg(t!("预标注异常：{e}", e = e)))?
 }
 
 #[tauri::command]
-pub async fn prelabel_all(app: AppHandle, state: State<'_, AppState>, run_id: i64, conf: f64) -> AppResult<PrelabelResult> {
+pub async fn prelabel_all(app: AppHandle, state: State<'_, AppState>, run_id: i64, conf: f64, batch: Option<i64>) -> AppResult<PrelabelResult> {
     let project = state.current()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = BusyGuard::new(&BUSY_PRELABEL);
         let progress = progress_emitter(app.clone(), "prelabel-progress");
-        training::prelabel_all(&project, &app.state::<Runtime>(), &app.state::<Predictor>(), run_id, conf, &progress)
+        training::prelabel_all(&project, &app.state::<Runtime>(), &app.state::<Predictor>(), run_id, conf, batch, &progress)
     })
     .await
     .map_err(|e| msg(t!("预标注异常：{e}", e = e)))?
@@ -1123,13 +1162,13 @@ pub async fn confirm_prelabels(state: State<'_, AppState>, ids: Vec<i64>) -> App
 }
 
 #[tauri::command]
-pub async fn split_summary(state: State<'_, AppState>) -> AppResult<SplitSummary> {
-    dataset::split_summary(&*state.current()?)
+pub async fn split_summary(state: State<'_, AppState>, batch: Option<i64>) -> AppResult<SplitSummary> {
+    dataset::split_summary(&*state.current()?, batch)
 }
 
 #[tauri::command]
-pub async fn assign_splits(state: State<'_, AppState>, ratios: [f64; 3], all: bool) -> AppResult<SplitSummary> {
-    dataset::assign_splits(&*state.current()?, ratios, all)
+pub async fn assign_splits(state: State<'_, AppState>, ratios: [f64; 3], all: bool, batch: Option<i64>) -> AppResult<SplitSummary> {
+    dataset::assign_splits(&*state.current()?, ratios, all, batch)
 }
 
 #[tauri::command]
@@ -1292,10 +1331,15 @@ pub async fn list_image_ids(
     annotations::list_ids(&*state.current()?, status.as_deref(), label, batch)
 }
 
-/// 最近 50 次导入，数据页按导入批次筛选用
+/// 当前项目的所有导入批次
 #[tauri::command]
 pub async fn list_import_batches(state: State<'_, AppState>) -> AppResult<Vec<images::ImportBatch>> {
     images::list_batches(&*state.current()?)
+}
+
+#[tauri::command]
+pub async fn rename_import_batch(state: State<'_, AppState>, batch: i64, name: String) -> AppResult<()> {
+    images::rename_batch(&*state.current()?, batch, &name)
 }
 
 #[tauri::command]

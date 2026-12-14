@@ -41,6 +41,7 @@ import {
   PredResult,
   PredTag,
   ProjectInfo,
+  ImportBatch,
   RunInfo,
   SamResult,
   ShareEvent,
@@ -50,9 +51,11 @@ import { prefs, useApp, useReview } from "../store";
 import { statusTag } from "../status";
 import AnnotCanvas, { Box, Poly, RectXYWH, Tool } from "../components/AnnotCanvas";
 import AiRulesDrawer from "../components/AiRulesDrawer";
+import ImportModelModal from "../components/ImportModelModal";
+import ProjectBatchSelect from "../components/ProjectBatchSelect";
 import { t } from "../i18n";
 import { xuntongEnabled } from "../features";
-import { allReady, readyOf } from "../trainReady";
+import { readyOf } from "../trainReady";
 import { isPoor, metricNames, rateMetric } from "./Train";
 
 const PALETTE = ["#3d8bfd", "#e5534b", "#2fb67c", "#e7a33e", "#9b7bf2", "#14b8a6", "#f472b6", "#a3e635", "#f97316", "#60a5fa"];
@@ -195,10 +198,14 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
   const highlight = useApp((s) => s.highlight);
   const queue = useApp((s) => s.queue);
   const clearQueue = useApp((s) => s.clearQueue);
+  const selectedBatch = useApp((s) => s.activeBatch);
+  const setActiveBatch = useApp((s) => s.setActiveBatch);
+  const [projectBatches, setProjectBatches] = useState<ImportBatch[]>([]);
   const annotateQueue = useApp((s) => s.annotateQueue);
   // 实时协作：浏览器里的成员（remote），或者发起人正在共享
   const team = useApp((s) => s.team);
   const remote = team.remote;
+  const activeBatch = remote ? null : selectedBatch;
   const myId = remote ? (team.me?.id ?? -1) : 0;
   const isAnnotator = remote && team.me?.role === "annotator";
   const canReview = !remote || team.me?.role === "reviewer";
@@ -576,14 +583,23 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
 
   // ---------- 图片列表与翻图 ----------
 
+  useEffect(() => {
+    if (remote) return;
+    let active = true;
+    api.listImportBatches().then((batches) => {
+      if (active) setProjectBatches(batches);
+    }).catch((error) => { if (active) message.error(errText(error)); });
+    return () => { active = false; };
+  }, [remote, project.path, message]);
+
   /** 重新读每张图的状态；读不到（比如发起人的版本较旧）就不显示状态点 */
   const loadStatuses = useCallback(async () => {
     const st = await api.imageStatuses().catch(() => null);
     setStatusMap(new Map<number, ImageStatus>(st ?? []));
     // 有预标注还没确认的（协作成员那边不支持按这个筛，不显示）
-    const pre = remote ? [] : await api.listImageIds(null, -2).catch(() => [] as number[]);
+    const pre = remote ? [] : await api.listImageIds(null, -2, activeBatch).catch(() => [] as number[]);
     setPreSet(new Set(pre));
-  }, [remote]);
+  }, [remote, activeBatch]);
 
   useEffect(() => {
     let alive = true;
@@ -597,9 +613,9 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
         all = queue.ids.filter((id) => exist.has(id));
       } else if (filter === "pre") {
         // 有预标注还没确认的
-        all = await api.listImageIds(null, -2);
+        all = await api.listImageIds(null, -2, activeBatch);
       } else {
-        all = await api.listImageIds(filter === "all" || filter === "queue" ? null : filter);
+        all = await api.listImageIds(filter === "all" || filter === "queue" ? null : filter, null, activeBatch);
       }
       if (!alive) return;
       let start = 0;
@@ -607,16 +623,17 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
       if (focus != null && all.includes(focus)) start = all.indexOf(focus);
       else if (filter === "all") {
         // 默认从第一张未标注的图开始
-        const todo = await api.listImageIds("todo");
+        const todo = await api.listImageIds("todo", null, activeBatch);
         if (todo.length) start = Math.max(0, all.indexOf(todo[0]));
       }
+      if (!alive) return;
       setIds(all);
       setIdx(start);
     })().catch((e) => message.error(errText(e)));
     return () => {
       alive = false;
     };
-  }, [filter, flush, loadStatuses, takeFocusImage, message, queue, idsVersion]);
+  }, [filter, flush, loadStatuses, takeFocusImage, message, queue, idsVersion, activeBatch]);
 
   const clearSam = () => {
     setSamPoints([]);
@@ -1105,6 +1122,7 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
   const confKey = (src: AiSrc) => (src === "text" ? "textConf" : "prelabelConf");
   const confDefault = (src: AiSrc) => (src === "text" ? "0.2" : "0.4");
   const [models, setModels] = useState<RunInfo[]>([]);
+  const [importingModel, setImportingModel] = useState(false);
   const [modelId, setModelId] = useState<number | null>(null);
   const [aiSrc, setAiSrc] = useState<AiSrc>(() => {
     let saved = (prefs.get("aiSrc", "model") as AiSrc) || "model";
@@ -1127,22 +1145,17 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
     };
   }, []);
 
-  useEffect(() => {
-    api
-      .listRuns()
-      .then((rs) => {
-        // 只列和项目任务对得上的模型
-        const ok = rs.filter((r) => r.hasWeights);
-        setModels(ok);
-        // 默认用训练完成、指标最高的那个；效果很差的排在后面；还在训练的不默认选（权重随时在变）
-        const score = (r: RunInfo) => (isPoor(task, r.bestMap50) ? 0 : 2) + (r.status === "done" ? 1 : 0);
-        const best = ok
-          .filter((r) => r.status !== "running")
-          .sort((a, b) => score(b) - score(a) || (b.bestMap50 ?? -1) - (a.bestMap50 ?? -1))[0];
-        setModelId(best?.id ?? null);
-      })
-      .catch(() => {});
+  const loadModels = useCallback(async (selected?: number) => {
+    const runs = await api.listRuns();
+    const available = runs.filter((r) => r.hasWeights && r.status !== "running" && (!r.task || r.task === task));
+    const best = [...available].sort((a, b) => (b.bestMap50 ?? -1) - (a.bestMap50 ?? -1))[0];
+    setModels(available);
+    setModelId((current) => selected ?? (available.some((r) => r.id === current) ? current : best?.id ?? null));
   }, [task]);
+
+  useEffect(() => {
+    loadModels().catch(() => {});
+  }, [loadModels, project.path]);
 
   // 切到巡瞳 AI 时拉一次可用模型
   useEffect(() => {
@@ -1290,7 +1303,9 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
       title: t("批量预标注（{what}）", { what }),
       content: (
         <>
-          {t("对所有「未标注」且还没有标注的图片运行{what}。预标注的图片仍然算未标注，需要你逐张检查确认后才会用于训练。", { what })}
+          {activeBatch == null
+            ? t("对所有「未标注」且还没有标注的图片运行{what}。预标注的图片仍然算未标注，需要你逐张检查确认后才会用于训练。", { what })
+            : t("对当前子项目里还没有标注的图片运行{what}，结果需要逐张检查确认。", { what })}
           {aiSrc === "ai" && <div style={{ marginTop: 8, color: "var(--warn)" }}>{t("巡瞳 AI 每张图计 1 次调用，会消耗你的套餐额度。")}</div>}
         </>
       ),
@@ -1320,13 +1335,13 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
     try {
       await flush();
       // 记下跑之前就有预标注待确认的图，跑完一比就知道这次新标了哪些
-      const before = new Set(await api.listImageIds(null, -2).catch(() => [] as number[]));
+      const before = new Set(await api.listImageIds(null, -2, activeBatch).catch(() => [] as number[]));
       const r =
         aiSrc === "model"
-          ? await api.prelabelAll(modelId as number, conf)
+          ? await api.prelabelAll(modelId as number, conf, activeBatch)
           : aiSrc === "text"
-            ? await api.textPrelabelAll(conf)
-            : await api.aiPrelabelAll(aiModel, conf);
+            ? await api.textPrelabelAll(conf, activeBatch)
+            : await api.aiPrelabelAll(aiModel, conf, activeBatch);
       await loadLabels();
       // 预标注只改还没有标注的图：当前图没标、也没有没保存的改动时才重新读，免得冲掉正在改的
       const empty = !boxesRef.current.length && !polysRef.current.length && !posesRef.current.length && !tagsRef.current.length;
@@ -1342,7 +1357,7 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
             : isPose
               ? t("已预标注 {images} 张图片，共 {n} 个目标", v)
               : t("已预标注 {images} 张图片，共 {n} 个框", v);
-      const after = r.images > 0 ? await api.listImageIds(null, -2).catch(() => [] as number[]) : [];
+      const after = r.images > 0 ? await api.listImageIds(null, -2, activeBatch).catch(() => [] as number[]) : [];
       const fresh = after.filter((id) => !before.has(id));
       const batchIds = fresh.length ? fresh : after;
       if (!batchIds.length) {
@@ -1670,13 +1685,26 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
 
   // ---------- 渲染 ----------
 
+  const batchSelector = !remote && projectBatches.length > 0 && (
+    <ProjectBatchSelect compact batches={projectBatches} value={activeBatch} disabled={!!batch}
+      onChange={(next) => {
+        if (next === activeBatch) return;
+        void flush().then(() => {
+          if (dirty.current) return;
+          setFilter("all");
+          setActiveBatch(next);
+        }).catch((error) => message.error(errText(error)));
+      }} />
+  );
+
   if (ids && ids.length === 0 && filter === "all") {
     return (
       <div className="empty-page">
         {remote ? (
           <Empty description={isAnnotator ? t("还没有分给你的图。发起人分配后这里会自动出现") : t("项目里还没有图片")} />
         ) : (
-          <Empty description={t("项目里还没有图片")}>
+          <Empty description={activeBatch == null ? t("项目里还没有图片") : t("当前子项目还没有图片")}>
+            {batchSelector}
             <Button type="primary" onClick={() => setPage("data")}>
               {t("去导入图片")}
             </Button>
@@ -1773,7 +1801,6 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
               }) + orP;
   // 够不够训练：每个类别标到最低线就提示可以先训练一版（只算能参与训练的：没确认的预标注、跳过的图不算）
   const ready = readyOf(task);
-  const canTrain = !remote && allReady(task, labels.map((l) => l.trainCount));
 
   const startStripResize = (e: { clientY: number; preventDefault: () => void }) => {
     e.preventDefault();
@@ -1798,6 +1825,7 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
   return (
     <div className="annot" style={{ gridTemplateRows: `42px minmax(0, 1fr) ${stripH}px` }}>
       <div className="annot-top">
+        {batchSelector}
         <Button size="small" icon={<LeftOutlined />} disabled={idx === 0} onClick={() => go(idx - 1)} />
         <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
           <strong>{meta?.name ?? "—"}</strong>{" "}
@@ -2195,6 +2223,11 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
         ))}
       </Modal>
 
+      <ImportModelModal
+        open={importingModel}
+        onClose={() => setImportingModel(false)}
+        onDone={(id) => loadModels(id).catch((error) => message.error(errText(error)))}
+      />
       <aside className="annot-side">
         {aiAllowed && (
         <section>
@@ -2211,18 +2244,10 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
           {srcOptions.length > 1 && (
             <Segmented size="small" block value={aiSrc} options={srcOptions} onChange={(v) => pickSrc(v as AiSrc)} style={{ marginBottom: 8 }} />
           )}
-          {aiSrc === "model" && models.length === 0 && (
-            <div className="dim" style={{ fontSize: 12 }}>
-              {isCls
-                ? t("每个类别标够 {n} 张就能训练一个模型，让它帮你标剩下的图。", { n: ready.min })
-                : t("每个类别标够 {n} 个就能训练一个模型，让它帮你标剩下的图。", { n: ready.min })}
-              {!remote && (
-                <>
-                  {" "}
-                  <a onClick={() => setPage("train")}>{t("去训练")}</a>
-                </>
-              )}
-            </div>
+          {aiSrc === "model" && !remote && (
+            <Button size="small" block style={{ marginBottom: 6 }} onClick={() => setImportingModel(true)}>
+              {t("导入 ONNX 模型")}
+            </Button>
           )}
           {aiSrc === "model" && models.length > 0 && (
             <Select
@@ -2234,7 +2259,7 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
                 value: r.id,
                 // 指标后面给个结论（可用 / 一般 / 差），很差的直接说不建议用
                 label:
-                  `${r.name} · ${metricNames(task).m50} ${r.bestMap50?.toFixed(3) ?? "—"}` +
+                  `${r.config?.displayName || r.name} · ${metricNames(task).m50} ${r.bestMap50?.toFixed(3) ?? "—"}` +
                   (r.bestMap50 == null
                     ? ""
                     : isPoor(task, r.bestMap50)
@@ -2648,15 +2673,7 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
                 ? t("好的图也要选类别；只有模糊、无关的图才点「不要这张」，它不参与训练。")
                 : t("图里没有要找的东西也算标好了（合格样本，模型靠它学会不乱报）；只有模糊、无关的图才点「不要这张」。")}
           </div>
-          {canTrain && (
-            // 每个类别都够数了：提示可以先训练一版看看
-            <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: "nowrap" }}>
-              <span style={{ fontSize: 12, color: "var(--ok)", flex: 1 }}>{t("可以先训练一版了")}</span>
-              <Button size="small" onClick={() => setPage("train")}>
-                {t("去训练")}
-              </Button>
-            </div>
-          )}
+
         </section>
       </aside>
 
@@ -2689,26 +2706,11 @@ export default function Annotate({ project }: { project: ProjectInfo }) {
         footer={
           endInfo && (
             <Space>
-              {!remote && endInfo.done > 0 && (
-                <Button
-                  type={endInfo.todo > 0 ? "default" : "primary"}
-                  onClick={() => {
-                    setEndInfo(null);
-                    setPage("train");
-                  }}
-                >
-                  {t("去训练")}
-                </Button>
-              )}
-              {/* 一张都没标（比如全跳过了）：去训练也没用，去数据页看看 */}
-              {!remote && endInfo.done === 0 && endInfo.todo === 0 && (
-                <Button
-                  type="primary"
-                  onClick={() => {
-                    setEndInfo(null);
-                    setPage("data");
-                  }}
-                >
+              {!remote && (
+                <Button onClick={() => {
+                  setEndInfo(null);
+                  setPage("data");
+                }}>
                   {t("去数据页")}
                 </Button>
               )}

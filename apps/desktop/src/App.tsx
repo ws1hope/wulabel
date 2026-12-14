@@ -1,25 +1,20 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { App as AntApp, Button, Space, Tooltip } from "antd";
 import {
-  AimOutlined,
-  AuditOutlined,
-  BarChartOutlined,
   CloseOutlined,
-  CodeSandboxOutlined,
   FormOutlined,
-  HeartOutlined,
   HomeOutlined,
   MessageOutlined,
   PictureOutlined,
   SettingOutlined,
-  TeamOutlined,
 } from "@ant-design/icons";
-import { api, appApi, BusyTasks, busyList, OPEN_FEEDBACK_EVENT, ShareStatus, taskName, UpdateInfo } from "./api";
+import { api, appApi, BusyTasks, busyList, OPEN_FEEDBACK_EVENT, ShareStatus, isSpecialTask, taskName, UpdateInfo } from "./api";
 import { listen } from "./transport";
 import { PageKey, prefs, useApp, useReview } from "./store";
 import Home from "./pages/Home";
 import Data from "./pages/Data";
 import Annotate from "./pages/Annotate";
+import PixelTextAnnotate from "./pages/PixelTextAnnotate";
 import Review from "./pages/Review";
 import Train, { explainError, isPoor, metricNames, noValRun, rateMetric } from "./pages/Train";
 import Health from "./pages/Health";
@@ -39,13 +34,6 @@ const NAV: { key: PageKey; label: string; icon: ReactNode; needProject: boolean 
   { key: "home", label: t("项目"), icon: <HomeOutlined />, needProject: false },
   { key: "data", label: t("数据"), icon: <PictureOutlined />, needProject: true },
   { key: "annotate", label: t("标注"), icon: <FormOutlined />, needProject: true },
-  // 只在团队协作时显示
-  { key: "review", label: t("审核"), icon: <AuditOutlined />, needProject: true },
-  { key: "health", label: t("体检"), icon: <HeartOutlined />, needProject: true },
-  { key: "train", label: t("训练"), icon: <BarChartOutlined />, needProject: true },
-  { key: "eval", label: t("评估"), icon: <AimOutlined />, needProject: true },
-  { key: "deploy", label: t("部署"), icon: <CodeSandboxOutlined />, needProject: true },
-  { key: "team", label: t("协作"), icon: <TeamOutlined />, needProject: true },
 ];
 
 const TITLES: Record<PageKey, string> = {
@@ -339,7 +327,7 @@ export default function App() {
       </header>
 
       <nav className="nav">
-        {NAV.filter((n) => n.key !== "review" || review).map((n) => (
+        {NAV.map((n) => (
           <button
             key={n.key}
             className={page === n.key ? "on" : ""}
@@ -348,7 +336,6 @@ export default function App() {
           >
             {n.icon}
             {n.label}
-            {n.key === "team" && team.shareRunning && <span className="presence-dot" style={{ position: "absolute", marginLeft: 22 }} />}
             {n.key === "review" && !!project?.stats.labeled && <span className="nav-badge">{project.stats.labeled > 999 ? "999+" : project.stats.labeled}</span>}
           </button>
         ))}
@@ -363,8 +350,10 @@ export default function App() {
         {/* 页面出错只影响这一块；换页面时重新来（key 跟着页面变） */}
         <ErrorBoundary key={page} where={`page:${page}`} onHome={() => setPage("home")} onFeedback={() => feedbackRef.current()}>
         {page === "home" && <Home />}
-        {page === "data" && project && <Data project={project} />}
-        {page === "annotate" && project && <Annotate project={project} />}
+        {page === "data" && project && <Data key={project.path} project={project} />}
+        {page === "annotate" && project && (isSpecialTask(project.task)
+          ? <PixelTextAnnotate key={project.path} project={project} />
+          : <Annotate key={project.path} project={project} />)}
         {page === "review" && project && review && <Review project={project} />}
         {page === "health" && project && <Health project={project} />}
         {page === "train" && project && <Train project={project} />}

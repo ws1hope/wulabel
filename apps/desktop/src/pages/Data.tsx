@@ -46,13 +46,14 @@ import { t } from "../i18n";
 import { xuntongEnabled } from "../features";
 import { allReady, readyOf } from "../trainReady";
 import ImageViewer from "../components/ImageViewer";
+import { isSpecialTask } from "../api";
 import ExportModal from "../components/ExportModal";
 import VersionsModal from "../components/VersionsModal";
 import { PickModal, QualityModal } from "../components/DataTools";
 import CollabModal from "../components/CollabModal";
 import ConvertModal from "../components/ConvertModal";
 import { XuntongPullModal } from "../components/Xuntong";
-import { fmtTime } from "./Train";
+import ProjectBatchSelect, { projectBatchName } from "../components/ProjectBatchSelect";
 
 const PAGE_SIZE = 120;
 const IMAGE_EXTS = ["jpg", "jpeg", "png", "bmp", "webp", "tif", "tiff"];
@@ -98,9 +99,11 @@ export default function Data({ project }: { project: ProjectInfo }) {
   const [labelList, setLabelList] = useState<Label[]>([]);
   // 类别读回来之前不显示下一步提示，免得先闪一下「先添加类别」
   const [labelsLoaded, setLabelsLoaded] = useState(false);
-  // 按导入批次筛：只看某次导入的图
-  const [batchFilter, setBatchFilter] = useState<number | null>(null);
+  const batchFilter = useApp((s) => s.activeBatch);
+  const setActiveBatch = useApp((s) => s.setActiveBatch);
   const [batches, setBatches] = useState<ImportBatch[]>([]);
+  const [batchName, setBatchName] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState(false);
   const [page, setPage] = useState(1);
   const [items, setItems] = useState<ImageItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -149,24 +152,54 @@ export default function Data({ project }: { project: ProjectInfo }) {
   const [streamSaved, setStreamSaved] = useState(0);
   const [streamDir, setStreamDir] = useState<string | null>(null);
 
+  const loadRevision = useRef(0);
   const load = useCallback(async () => {
+    if (useApp.getState().project?.path !== project.path || useApp.getState().activeBatch !== batchFilter) return;
+    const revision = ++loadRevision.current;
+    const isCurrent = () => loadRevision.current === revision && useApp.getState().project?.path === project.path
+      && useApp.getState().activeBatch === batchFilter;
     try {
-      const r = await api.listImages(filter, (page - 1) * PAGE_SIZE, PAGE_SIZE, labelFilter, batchFilter);
-      // 删除后当前页可能空了，退回上一页
-      if (r.items.length === 0 && page > 1) {
-        setPage(page - 1);
+      const [result, lastImport, labels, importBatches] = await Promise.all([
+        api.listImages(filter, (page - 1) * PAGE_SIZE, PAGE_SIZE, labelFilter, batchFilter),
+        api.lastImport(),
+        api.listLabels(),
+        api.listImportBatches(),
+      ]);
+      if (!isCurrent()) return;
+      setBatches(importBatches);
+      if (batchFilter != null && !importBatches.some((batch) => batch.batch === batchFilter)) {
+        setPage(1);
+        setActiveBatch(null);
         return;
       }
-      setItems(r.items);
-      setTotal(r.total);
-      setLast(await api.lastImport());
-      setLabelList(await api.listLabels());
+      // 删除后当前页可能空了，退回最后一页
+      const lastPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
+      if (page > lastPage) {
+        setPage(lastPage);
+        return;
+      }
+      setItems(result.items);
+      setTotal(result.total);
+      setLast(lastImport);
+      setLabelList(labels);
       setLabelsLoaded(true);
-      setBatches(await api.listImportBatches());
     } catch (e) {
-      message.error(errText(e));
+      if (isCurrent()) message.error(errText(e));
     }
-  }, [filter, page, labelFilter, batchFilter, message]);
+  }, [filter, page, labelFilter, batchFilter, setActiveBatch, project.path, message]);
+
+  const changeBatch = useCallback((batch: number | null) => {
+    if (useApp.getState().project?.path !== project.path || useApp.getState().activeBatch === batch) return;
+    setItems([]);
+    setTotal(0);
+    setViewIndex(null);
+    setSelected(new Set());
+    setPage(1);
+    setFilter("all");
+    setLabelFilter(null);
+    setActiveBatch(batch);
+  }, [setActiveBatch, project.path]);
+
   // 采集过程中的事件回调里总是调用最新的 load（翻页、筛选变了也对）
   const loadRef = useRef(load);
   loadRef.current = load;
@@ -318,7 +351,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
       const ids = await api.listImageIds(filter === "all" ? null : filter, labelFilter, batchFilter);
       const name =
         labelFilter == null
-          ? t("这次导入的图")
+          ? active ? projectBatchName(active) : t("这次导入的图")
           : labelFilter === -1
           ? t("没有标注的图")
           : labelFilter === -2
@@ -417,6 +450,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
       const unlisten = await listen<ImportProgress>("import-progress", (e) => setProgress(e.payload));
       try {
         const r = await api.importImages(paths, importCopy.current);
+        if (r.batch != null) changeBatch(r.batch);
         showResult(r);
         await load();
         await refreshStats();
@@ -429,7 +463,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
         importing.current = false;
       }
     },
-    [load, refreshStats, showResult, message],
+    [changeBatch, load, refreshStats, showResult, message],
   );
 
   const stopImport = () => {
@@ -458,6 +492,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
       const unlisten = await listen<ImportProgress>("import-progress", (e) => setProgress(e.payload));
       try {
         const r = await api.importDataset(dir);
+        if (r.batch != null) changeBatch(r.batch);
         await load();
         await refreshStats();
         modal.success({
@@ -488,7 +523,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
         importing.current = false;
       }
     },
-    [load, refreshStats, message, modal],
+    [changeBatch, load, refreshStats, message, modal],
   );
 
   /** 文件夹里有好几个带图的子文件夹：问要不要按文件夹名当类别直接标好。
@@ -679,6 +714,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
     const unlisten = await listen<VideoProgress>("video-progress", (e) => setVideoProgress(e.payload));
     try {
       const r = await api.extractVideo(paths, every, max);
+      if (r.batch != null) changeBatch(r.batch);
       await load();
       await refreshStats();
       const text = r.stopped
@@ -775,6 +811,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
     });
     try {
       const r = await api.extractStream(url, every, max, minutes, dedup);
+      if (r.batch != null) changeBatch(r.batch);
       const text = r.duplicated
         ? t("采集完成：新增 {added} 张，跳过重复 {dup} 张", { added: r.added, dup: r.duplicated })
         : t("采集完成：新增 {added} 张", { added: r.added });
@@ -821,10 +858,11 @@ export default function Data({ project }: { project: ProjectInfo }) {
     }
   };
 
-  const s = project.stats;
+  const active = batches.find((batch) => batch.batch === batchFilter);
+  const s = active ? { ...active, total: active.count } : project.stats;
   const pct = s.total ? Math.round(((s.labeled + s.reviewed) / s.total) * 100) : 0;
   // 空项目：不显示一排 0 和筛选，换成一张大的导入卡片
-  const empty = s.total === 0;
+  const empty = project.stats.total === 0;
   const datasetLabel = isClsTask(project.task)
     ? t("导入分类数据集（每个类别一个文件夹）")
     : project.task === "pose"
@@ -913,8 +951,8 @@ export default function Data({ project }: { project: ProjectInfo }) {
             </Button>
           </Dropdown>
           {!empty && (
-            <Tooltip title={s.labeled + s.reviewed === 0 ? t("还没有已标注的图片") : undefined}>
-              <Button icon={<ExportOutlined />} disabled={s.labeled + s.reviewed === 0} onClick={() => setShowExport(true)}>
+            <Tooltip title={project.stats.labeled + project.stats.reviewed === 0 ? t("还没有已标注的图片") : undefined}>
+              <Button icon={<ExportOutlined />} disabled={project.stats.labeled + project.stats.reviewed === 0} onClick={() => setShowExport(true)}>
                 {t("导出数据集")}
               </Button>
             </Tooltip>
@@ -922,24 +960,24 @@ export default function Data({ project }: { project: ProjectInfo }) {
           {!empty && (
             <Dropdown
               trigger={["click"]}
-              disabled={s.total === 0}
+              disabled={project.stats.total === 0}
               menu={{
                 items: [
-                  {
+                  ...(batchFilter == null ? [{
                     key: "last",
                     icon: <RollbackOutlined />,
                     label: last ? t("撤销上次导入（{n} 张）", { n: last.count }) : t("撤销上次导入"),
                     disabled: !last,
-                  },
-                  { key: "versions", icon: <HistoryOutlined />, label: t("数据集版本（保存快照、对比、恢复）") },
+                  }] : []),
+                  ...(isSpecialTask(project.task) ? [] : [{ key: "versions", icon: <HistoryOutlined />, label: t("数据集版本（保存快照、对比、恢复）") }]),
                   { key: "quality", icon: <EyeInvisibleOutlined />, label: t("图片质量筛查（模糊、过暗、过曝）") },
-                  { key: "pick", icon: <AimOutlined />, label: t("挑选最值得标的图（用模型）") },
-                  { key: "collab", icon: <TeamOutlined />, label: t("多人协作（分包、合并回来）") },
+                  ...(isSpecialTask(project.task) ? [] : [{ key: "pick", icon: <AimOutlined />, label: t("挑选最值得标的图（用模型）") }]),
+                  ...(isSpecialTask(project.task) ? [] : [{ key: "collab", icon: <TeamOutlined />, label: t("多人协作（分包、合并回来）") }]),
                   // 检测、分割、关键点项目：按每张图标过的类别生成多标签分类项目
-                  ...(isClsTask(project.task) ? [] : [{ key: "convert", icon: <SwapOutlined />, label: t("转成多标签分类项目") }]),
+                  ...(isClsTask(project.task) || isSpecialTask(project.task) ? [] : [{ key: "convert", icon: <SwapOutlined />, label: t("转成多标签分类项目") }]),
                   { key: "select", icon: <CheckSquareOutlined />, label: t("批量选择") },
-                  { type: "divider" },
-                  { key: "all", icon: <ClearOutlined />, label: t("清空全部图片（{n} 张）", { n: s.total }), danger: true },
+                  ...(batchFilter == null ? [{ type: "divider" as const },
+                    { key: "all", icon: <ClearOutlined />, label: t("清空全部图片（{n} 张）", { n: project.stats.total }), danger: true }] : []),
                 ],
                 onClick: ({ key }) => {
                   if (key === "last" && last) confirmDelete(t("撤销上次导入，删除这 {n} 张图片？", { n: last.count }), "last");
@@ -953,7 +991,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
                     setSelected(new Set());
                     anchor.current = null;
                   }
-                  if (key === "all") confirmDelete(t("清空项目里全部 {n} 张图片？", { n: s.total }), "all");
+                  if (key === "all") confirmDelete(t("清空项目里全部 {n} 张图片？", { n: project.stats.total }), "all");
                 },
               }}
             >
@@ -1019,6 +1057,14 @@ export default function Data({ project }: { project: ProjectInfo }) {
         ))}
 
       {!empty && (
+        <div className="row" style={{ gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+          <strong>{t("子项目")}</strong>
+          <ProjectBatchSelect batches={batches} value={batchFilter} onChange={changeBatch} />
+          {active && <Button onClick={() => setBatchName(projectBatchName(active))}>{t("重命名")}</Button>}
+        </div>
+      )}
+
+      {!empty && (
         <>
           <div className="cards" style={{ gridTemplateColumns: "repeat(4, 1fr)", marginBottom: 14 }}>
             <div className="card">
@@ -1063,17 +1109,6 @@ export default function Data({ project }: { project: ProjectInfo }) {
                   { value: -2, label: t("有预标注还没确认的") },
                   { value: -1, label: t("没有任何标注的") },
                 ]}
-              />
-              <Select
-                style={{ minWidth: 200 }}
-                allowClear
-                placeholder={t("全部导入批次")}
-                value={batchFilter ?? undefined}
-                onChange={(v) => {
-                  setBatchFilter(v ?? null);
-                  setPage(1);
-                }}
-                options={batches.map((b) => ({ value: b.batch, label: t("{time} 导入的 {n} 张", { time: fmtTime(b.createdAt), n: b.count }) }))}
               />
               {(labelFilter != null || batchFilter != null) && total > 0 && !selecting && (
                 <Button size="small" type="primary" onClick={annotateFiltered}>
@@ -1221,15 +1256,34 @@ export default function Data({ project }: { project: ProjectInfo }) {
         onIndex={setViewIndex}
         onAnnotate={(id) => {
           setViewIndex(null);
-          annotateImage(id);
+          annotateImage(id, undefined, batchFilter);
         }}
       />
 
-      <ExportModal project={project} open={showExport} onClose={() => setShowExport(false)} />
+      <ExportModal project={project} batches={batches} activeBatch={batchFilter}
+        open={showExport} onClose={() => setShowExport(false)} />
+      <Modal title={t("重命名子项目")} open={batchName != null} onCancel={() => setBatchName(null)}
+        confirmLoading={renaming} okButtonProps={{ disabled: !batchName?.trim() }}
+        onOk={async () => {
+          if (!active || !batchName?.trim()) return;
+          setRenaming(true);
+          try {
+            await api.renameImportBatch(active.batch, batchName.trim());
+            setBatchName(null);
+            await load();
+          } catch (e) {
+            message.error(errText(e));
+          } finally {
+            setRenaming(false);
+          }
+        }}>
+        <Input aria-label={t("子项目名称")} maxLength={80} value={batchName ?? ""} onChange={(e) => setBatchName(e.target.value)} />
+      </Modal>
       <XuntongPullModal
         open={xtOpen}
         onClose={() => setXtOpen(false)}
-        onDone={() => {
+        onDone={(result) => {
+          if (result.batch != null) changeBatch(result.batch);
           load();
           refreshStats();
         }}

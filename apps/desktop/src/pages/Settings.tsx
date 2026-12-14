@@ -536,9 +536,10 @@ export default function Settings() {
   return (
     <div className="page" style={{ maxWidth: 1000 }}>
       <h1>{t("设置")}</h1>
-      <p className="desc">{t("训练环境和下载源。标注、导入导出不需要训练环境。")}</p>
+      <p className="desc">{t("ONNX 推理环境在首次使用时准备。标注和数据集转换可以直接使用。")}</p>
 
-      <div className="card" style={{ marginBottom: 16 }}>
+      <details className="card" style={{ marginBottom: 16 }}>
+        <summary>{t("旧版训练环境（可选）")}</summary>
         <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
           <h2 style={{ fontSize: 15, margin: 0 }}>
             {t("训练环境")}{" "}
@@ -717,7 +718,7 @@ export default function Settings() {
             )}
           </>
         )}
-      </div>
+      </details>
 
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
@@ -896,7 +897,7 @@ export default function Settings() {
       <div className="card">
         <h2 style={{ fontSize: 15, marginTop: 0 }}>{t("使用已有的 Python 环境（高级）")}</h2>
         <p className="muted" style={{ marginTop: 0 }}>
-          {t("已经有装好 PyTorch 的环境可以直接指定，就不用再下载。需要 torch、torchvision、numpy、pillow，导出 ONNX 还需要 onnx。")}
+          {t("可指定已装 ONNX Runtime、NumPy、Pillow、OpenCV 和 PyYAML 的 Python 环境。")}
         </p>
         <Space.Compact style={{ width: "100%" }}>
           <Input value={python} placeholder={t("例如 D:\\envs\\torch\\Scripts\\python.exe（留空则用软件自己安装的环境）")} onChange={(e) => setPython(e.target.value)} />

@@ -62,6 +62,7 @@ struct KptInfo {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatasetImportResult {
+    pub batch: Option<i64>,
     pub format: String,
     pub images: usize,
     pub added: usize,
@@ -571,6 +572,12 @@ fn read(dir: &Path, task: &str) -> AppResult<(String, Vec<Item>, Option<KptInfo>
 }
 
 pub fn import(p: &Project, dir: &Path, progress: &(dyn Fn(usize, usize) + Sync)) -> AppResult<DatasetImportResult> {
+    if p.meta.task == "ocr" {
+        return crate::annotation_tasks::import_ocr(p, dir, progress);
+    }
+    if p.meta.task == "semantic" {
+        return Err(msg(t!("语义分割请先导入原图，再在标注页导入对应的 PNG 掩膜")));
+    }
     let (format, items, kinfo) = read(dir, &p.meta.task)?;
     if items.is_empty() {
         return Err(msg(t!("数据集里没有找到图片")));
@@ -774,6 +781,7 @@ pub fn import(p: &Project, dir: &Path, progress: &(dyn Fn(usize, usize) + Sync))
         }
     }
     Ok(DatasetImportResult {
+        batch: r.batch,
         format,
         images: items.len(),
         added: r.added,
@@ -875,7 +883,7 @@ mod tests {
         let src = sample(&base);
         for fmt in [Format::Yolo, Format::Coco, Format::Voc] {
             let out = base.join(format!("out-{fmt:?}"));
-            dataset::export(&src, &ExportOptions { format: fmt, out_dir: out.clone(), only_reviewed: false, ratios: [0.75, 0.25, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).unwrap();
+            dataset::export(&src, &ExportOptions { batch: None, format: fmt, out_dir: out.clone(), only_reviewed: false, ratios: [0.75, 0.25, 0.0], copy_files: false, skip_classes: vec![] }, &|_, _| {}).unwrap();
             let dst_dir = base.join(format!("dst-{fmt:?}"));
             fs::create_dir_all(&dst_dir).unwrap();
             let dst = Project::create(&dst_dir, "d", "detect").unwrap();
@@ -883,7 +891,7 @@ mod tests {
             assert_eq!(r.format, format!("{fmt:?}").to_uppercase());
             assert_eq!((r.images, r.added, r.boxes), (8, 8, 16), "{fmt:?}");
             assert_eq!(r.labels_added, vec!["car", "person & <kid>"]);
-            let s = dataset::split_summary(&dst).unwrap();
+            let s = dataset::split_summary(&dst, None).unwrap();
             assert_eq!((s.train, s.val), (6, 2), "{fmt:?} 划分要保留");
             // 第一张图的 car 框还原到 (10,5,20,10)
             let anns = annotations::load(&dst, 1).unwrap().annotations;

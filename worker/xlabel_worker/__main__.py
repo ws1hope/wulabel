@@ -42,6 +42,10 @@ def main() -> int:
             from . import serve
 
             serve.run()
+        elif cmd == "serve-onnx":
+            from . import onnx_serve
+
+            onnx_serve.run()
         elif cmd == "export":
             from . import export
 
@@ -60,6 +64,11 @@ def main() -> int:
             from . import onnx_model
 
             emit("onnx", **onnx_model.inspect(args[1]))
+        elif cmd == "annotation-infer":
+            from . import annotation_infer
+
+            with open(args[1], encoding="utf-8") as f:
+                annotation_infer.run(json.load(f))
         elif cmd == "evaluate":
             from . import evaluate
 

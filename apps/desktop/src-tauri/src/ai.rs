@@ -305,6 +305,7 @@ pub fn prelabel_all(
     pr: &Predictor,
     model: &str,
     conf: f64,
+    batch: Option<i64>,
     progress: &dyn Fn(usize, usize),
     log: &(dyn Fn(String) + Sync),
 ) -> AppResult<PrelabelResult> {
@@ -312,10 +313,10 @@ pub fn prelabel_all(
     let (base, key) = config(rt)?;
     // 专用模型（含自己上传的模型）走批量接口，并发发送，快很多
     if model != CLASSES && model != LLM {
-        return prelabel_special(p, rt, pr, &base, &key, model, conf, progress, log);
+        return prelabel_special(p, rt, pr, &base, &key, model, conf, batch, progress, log);
     }
     let rules = rules(p)?;
-    let items = training::prelabel_targets(p)?;
+    let items = training::prelabel_targets(p, batch)?;
     let total = items.len();
     let mut result = PrelabelResult { images: 0, boxes: 0 };
     progress(0, total);
@@ -394,11 +395,12 @@ fn prelabel_special(
     key: &str,
     model: &str,
     conf: f64,
+    batch: Option<i64>,
     progress: &dyn Fn(usize, usize),
     log: &(dyn Fn(String) + Sync),
 ) -> AppResult<PrelabelResult> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let items = training::prelabel_targets(p)?;
+    let items = training::prelabel_targets(p, batch)?;
     let total = items.len();
     let mut result = PrelabelResult { images: 0, boxes: 0 };
     progress(0, total);

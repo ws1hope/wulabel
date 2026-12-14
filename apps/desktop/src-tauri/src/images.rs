@@ -23,6 +23,7 @@ const THUMB_SIZE: u32 = 256;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportResult {
+    pub batch: Option<i64>,
     pub added: usize,
     pub duplicated: usize,
     pub failed: Vec<String>,
@@ -287,7 +288,9 @@ pub(crate) fn import_batch_stoppable(
 
 /// 下一个导入批次号
 pub fn next_batch(project: &Project) -> AppResult<i64> {
-    Ok(project.conn.lock().query_row("SELECT COALESCE(MAX(batch), 0) + 1 FROM images", [], |r| r.get(0))?)
+    let conn = project.conn.lock();
+    conn.execute("INSERT INTO import_batches DEFAULT VALUES", [])?;
+    Ok(conn.last_insert_rowid())
 }
 
 /// 同 import_mapped，可以指定批次号。视频流边采边导入时分多次调用、共用一个批次，
@@ -349,7 +352,7 @@ fn import_inner(
         batch,
         now: db::now(),
         seen: HashMap::new(),
-        result: ImportResult { added: 0, duplicated: 0, failed: Vec::new(), stopped: 0, prelabeled: 0, unsupported: 0, unsupported_exts: Vec::new() },
+        result: ImportResult { batch: None, added: 0, duplicated: 0, failed: Vec::new(), stopped: 0, prelabeled: 0, unsupported: 0, unsupported_exts: Vec::new() },
         map: HashMap::new(),
     };
     let mut base = total;
@@ -372,6 +375,7 @@ fn import_inner(
         base += n;
         on_progress(base, total2);
     }
+    w.result.batch = (w.result.added > 0).then_some(batch);
     Ok((w.result, w.map))
 }
 
@@ -628,20 +632,49 @@ pub struct LastImport {
 #[serde(rename_all = "camelCase")]
 pub struct ImportBatch {
     pub batch: i64,
+    pub name: Option<String>,
     pub count: i64,
+    pub todo: i64,
+    pub labeled: i64,
+    pub reviewed: i64,
+    pub skipped: i64,
     pub created_at: i64,
 }
 
-/// 最近 50 次导入（数据页按导入批次筛选用；批次 0 是旧数据，不算）
+/// 所有包含图片的导入批次，批次 0 保留给历史图片
 pub fn list_batches(project: &Project) -> AppResult<Vec<ImportBatch>> {
     let conn = project.conn.lock();
     let mut stmt = conn.prepare(
-        "SELECT batch, COUNT(*), MAX(created_at) FROM images WHERE batch > 0 GROUP BY batch ORDER BY batch DESC LIMIT 50",
+        "SELECT i.batch, b.name, COUNT(*), MIN(i.created_at),
+                SUM(i.status = 'todo'), SUM(i.status = 'labeled'),
+                SUM(i.status = 'reviewed'), SUM(i.status = 'skipped')
+         FROM images i LEFT JOIN import_batches b ON b.id = i.batch
+         GROUP BY i.batch ORDER BY i.batch DESC",
     )?;
     let rows = stmt
-        .query_map([], |r| Ok(ImportBatch { batch: r.get(0)?, count: r.get(1)?, created_at: r.get::<_, Option<i64>>(2)?.unwrap_or(0) }))?
+        .query_map([], |r| Ok(ImportBatch {
+            batch: r.get(0)?, name: r.get(1)?, count: r.get(2)?, created_at: r.get(3)?,
+            todo: r.get(4)?, labeled: r.get(5)?, reviewed: r.get(6)?, skipped: r.get(7)?,
+        }))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+pub fn rename_batch(project: &Project, batch: i64, name: &str) -> AppResult<()> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(msg(t!("子项目名称须为 1 到 80 个字符")));
+    }
+    let saved = project.conn.lock().execute(
+        "INSERT INTO import_batches (id, name)
+         SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM images WHERE batch = ?1)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+        params![batch, name],
+    )?;
+    if saved == 0 {
+        return Err(msg(t!("找不到子项目")));
+    }
+    Ok(())
 }
 
 /// 最近一次导入的批次（批次 0 是旧数据，不算）
@@ -970,7 +1003,7 @@ mod tests {
         let base = temp_dir("bad");
         assert!(Project::create(&base, "", "detect").is_err());
         assert!(Project::create(&base, "a/b", "detect").is_err());
-        assert!(Project::create(&base, "ok", "ocr").is_err());
+        assert!(Project::create(&base, "ok", "unknown").is_err());
         assert!(Project::open(&base).is_err(), "普通文件夹不是项目");
         let _ = fs::remove_dir_all(&base);
     }

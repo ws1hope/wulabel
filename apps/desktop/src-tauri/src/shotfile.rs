@@ -213,7 +213,7 @@ pub fn import(p: &Project, files: &[PathBuf], copy: bool, progress: &(dyn Fn(usi
     let batch = images::next_batch(p)?;
     let (n1, n2) = (plain.len() * 2, shots.len() * 2);
     let total = n1 + n2;
-    let mut result = ImportResult { added: 0, duplicated: 0, failed: Vec::new(), stopped: 0, prelabeled: 0, unsupported: 0, unsupported_exts: Vec::new() };
+    let mut result = ImportResult { batch: None, added: 0, duplicated: 0, failed: Vec::new(), stopped: 0, prelabeled: 0, unsupported: 0, unsupported_exts: Vec::new() };
     // 立即调用的闭包：出错时也要删掉临时文件夹
     let r = (|| -> AppResult<()> {
         if !plain.is_empty() {
@@ -235,6 +235,7 @@ pub fn import(p: &Project, files: &[PathBuf], copy: bool, progress: &(dyn Fn(usi
         Ok(())
     })();
     let _ = fs::remove_dir_all(&tmp);
+    result.batch = (result.added > 0).then_some(batch);
     r.map(|_| result)
 }
 

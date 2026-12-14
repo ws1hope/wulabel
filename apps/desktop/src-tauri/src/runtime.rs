@@ -114,6 +114,7 @@ pub struct Runtime {
     /// 点了「取消」：停掉正在下载的文件和 uv 子进程
     cancel: AtomicBool,
     check_cache: Mutex<Option<(String, serde_json::Value)>>,
+    inference_install: Mutex<()>,
 }
 
 /// 安装日志（<环境目录>/install.log）：每行带时间，追加写
@@ -154,6 +155,7 @@ impl Runtime {
             installing: Mutex::new(false),
             cancel: AtomicBool::new(false),
             check_cache: Mutex::new(None),
+            inference_install: Mutex::new(()),
         }
     }
 
@@ -277,7 +279,11 @@ impl Runtime {
 
     /// 运行 worker 的命令（已设置好 PYTHONPATH 等环境变量）
     pub fn worker(&self, args: &[&str]) -> AppResult<Command> {
-        let py = self.python().ok_or_else(|| msg(t!("还没有训练环境，请先到「设置」里安装")))?;
+        let py = if matches!(args.first(), Some(&"onnx-info" | &"serve-onnx" | &"annotation-infer")) {
+            self.inference_python()?
+        } else {
+            self.python().ok_or_else(|| msg(t!("还没有训练环境，请先到「设置」里安装")))?
+        };
         let mut c = command(py);
         c.arg("-m").arg("xlabel_worker").args(args);
         c.env("PYTHONPATH", &self.worker_dir)
@@ -293,6 +299,71 @@ impl Runtime {
             c.env("HF_ENDPOINT", "https://hf-mirror.com");
         }
         Ok(c)
+    }
+
+    fn inference_python(&self) -> AppResult<PathBuf> {
+        let usable = |py: &Path| {
+            py.is_file() && command(py).args(["-c", "import cv2, numpy, onnxruntime, PIL, yaml"])
+                .output().is_ok_and(|out| out.status.success())
+        };
+        let _install = self.inference_install.lock();
+        let settings = self.settings();
+        if let Some(existing) = settings.python.as_deref().filter(|p| !p.trim().is_empty()).map(PathBuf::from).filter(|p| usable(p)) {
+            return Ok(existing);
+        }
+        let env = self.root().join("inference");
+        let py = if cfg!(windows) { env.join("Scripts/python.exe") } else { env.join("bin/python3") };
+        if usable(&py) {
+            return Ok(py);
+        }
+        let training_py = self.managed_python();
+        if usable(&training_py) {
+            return Ok(training_py);
+        }
+        let china = settings.mirror == "china";
+        let name = t!("安装 ONNX 推理环境");
+        let report = |finished: bool, failed: bool| crate::dlprogress::forward(&serde_json::json!({
+            "type": "download", "name": name, "done": 0, "total": 0, "speed": 0, "finished": finished, "failed": failed,
+        }));
+        report(false, false);
+        let log = self.open_install_log();
+        let log = |line: String| write_log(&log, &line);
+        let result = (|| -> AppResult<PathBuf> {
+            let uv = match self.uv() {
+                Some(uv) => uv,
+                None => download_uv(&self.root().join("bin"), china, &log, &|_, _, _, _| {}, &AtomicBool::new(false))?,
+            };
+            if !py.is_file() {
+                let mut create = command(&uv);
+                create.args(["venv", "--python", "3.11", "--allow-existing"]).arg(&env);
+                create.env("UV_PYTHON_INSTALL_DIR", self.root().join("python"));
+                if china {
+                    create.env("UV_PYTHON_INSTALL_MIRROR", "https://registry.npmmirror.com/-/binary/python-build-standalone");
+                }
+                run_logged(create, &log)?;
+            }
+            let install = |index: &str| {
+                let mut install = command(&uv);
+                install.args(["pip", "install", "--python"]).arg(&py)
+                    .args(["--index-url", index, "onnxruntime", "numpy", "pillow", "opencv-python-headless", "pyyaml"]);
+                run_logged(install, &log)
+            };
+            let pypi = "https://pypi.org/simple";
+            if china {
+                if let Err(error) = install("https://pypi.tuna.tsinghua.edu.cn/simple") {
+                    log(t!("ONNX 推理依赖的镜像安装失败，改用官方 PyPI：{error}", error = error));
+                    install(pypi).map_err(|error| msg(t!("镜像源和官方 PyPI 均未能安装 ONNX 推理依赖。官方源错误：{error}", error = error)))?;
+                }
+            } else {
+                install(pypi)?;
+            }
+            if !usable(&py) {
+                return Err(msg(t!("ONNX 推理环境不可用，请查看安装日志")));
+            }
+            Ok(py)
+        })();
+        report(result.is_ok(), result.is_err());
+        result
     }
 
     pub fn uv(&self) -> Option<PathBuf> {
@@ -1350,6 +1421,45 @@ fn extract_exe(zip_bytes: &[u8], exe: &str, out: &Path) -> AppResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn inference_dependencies_retry_pypi_and_reuse_environment() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::dataset::tests::temp("inference-dependency-fallback");
+        let rt = Runtime::new(dir.clone(), dir.clone(), dir.clone());
+        let py = dir.join("inference/bin/python3");
+        fs::create_dir_all(py.parent().unwrap()).unwrap();
+        let uv = dir.join("uv");
+        for (path, script) in [
+            (&py, "#!/bin/sh\ntest -f \"$0.ready\"\n"),
+            (&uv, r#"#!/bin/sh
+[ "$1" = pip ] && [ "$2" = install ] && [ "$3" = --python ] && [ "$5" = --index-url ] || exit 1
+printf '%s\n' "$6" >> "$4.indexes"
+case "$6" in
+  https://pypi.tuna.tsinghua.edu.cn/simple) echo 'HTTP 403 Forbidden' >&2; exit 2 ;;
+  https://pypi.org/simple) touch "$4.ready" ;;
+  *) exit 1 ;;
+esac
+"#),
+        ] {
+            fs::write(path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let settings = Settings {
+            uv: Some(uv.to_string_lossy().into_owned()),
+            mirror: "china".into(),
+            mirror_chosen: true,
+            ..Settings::default()
+        };
+        fs::write(dir.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(rt.inference_python().unwrap(), py);
+        assert_eq!(rt.inference_python().unwrap(), py);
+        let indexes = fs::read_to_string(py.with_extension("indexes")).unwrap();
+        assert_eq!(indexes, "https://pypi.tuna.tsinghua.edu.cn/simple\nhttps://pypi.org/simple\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn gpu(cuda: &str) -> Gpu {
         Gpu { name: "x".into(), vram_mb: 8000, driver: "1".into(), cuda: cuda.into() }

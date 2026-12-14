@@ -1,7 +1,8 @@
 import { getToken, invoke, isRemote, postJson } from "./transport";
 import { t } from "./i18n";
 
-export type Task = "detect" | "segment" | "classify" | "multilabel" | "pose";
+export type Task = "detect" | "segment" | "classify" | "multilabel" | "pose" | "semantic" | "ocr";
+export const isSpecialTask = (task: Task) => task === "semantic" || task === "ocr";
 
 /** 图像分类（单标签、多标签）：整图打类别，没有框 */
 export const isClsTask = (task: string | undefined) => task === "classify" || task === "multilabel";
@@ -10,6 +11,8 @@ export const isClsTask = (task: string | undefined) => task === "classify" || ta
 export const TASKS: { value: Task; readonly name: string; readonly desc: string }[] = [
   { value: "detect", get name() { return t("目标检测"); }, get desc() { return t("用矩形框标出目标的位置和类别"); } },
   { value: "segment", get name() { return t("实例分割"); }, get desc() { return t("用多边形或画笔描出目标轮廓"); } },
+  { value: "semantic", get name() { return t("语义分割"); }, get desc() { return t("为每个像素标记类别"); } },
+  { value: "ocr", get name() { return t("OCR"); }, get desc() { return t("标记文字四点框和识别文本"); } },
   { value: "classify", get name() { return t("图像分类"); }, get desc() { return t("给整张图片打类别标签"); } },
   { value: "multilabel", get name() { return t("多标签分类"); }, get desc() { return t("一张图可以同时打好几个类别标签，比如商品的多种损坏"); } },
   { value: "pose", get name() { return t("关键点"); }, get desc() { return t("标出人体或物体的关键点和骨架"); } },
@@ -82,7 +85,17 @@ export interface ImagePage {
   items: ImageItem[];
 }
 
+export interface OcrReviewItem {
+  id: number;
+  name: string;
+  status: ImageStatus;
+  text: string;
+  regions: number;
+  difficult: boolean;
+}
+
 export interface ImportResult {
+  batch: number | null;
   added: number;
   duplicated: number;
   failed: string[];
@@ -158,6 +171,7 @@ export interface ImportProgress {
 }
 
 export interface ExtractResult {
+  batch: number | null;
   videos: number;
   frames: number;
   added: number;
@@ -195,7 +209,12 @@ export interface StreamInfo {
 /** 一次导入 */
 export interface ImportBatch {
   batch: number;
+  name: string | null;
   count: number;
+  todo: number;
+  labeled: number;
+  reviewed: number;
+  skipped: number;
   createdAt: number;
 }
 
@@ -266,8 +285,8 @@ export interface KeypointData {
  */
 export interface Annotation {
   labelId: number | null;
-  type: "bbox" | "polygon" | "tag" | "keypoints";
-  data: number[] | KeypointData;
+  type: "bbox" | "polygon" | "tag" | "keypoints" | "mask" | "ocr";
+  data: number[] | KeypointData | MaskRun[] | TextRegion;
   score?: number | null;
   source: string;
 }
@@ -295,7 +314,26 @@ export interface SplitSummary {
   unset: number;
 }
 
-export type DatasetFormat = "yolo" | "coco" | "voc" | "cls";
+export type DatasetFormat = "yolo" | "coco" | "voc" | "cls" | "mask" | "ocr" | "ocr-rec";
+
+export type MaskRun = [number, number];
+export type PixelPoint = [number, number];
+
+export interface TextRegion {
+  points: [PixelPoint, PixelPoint, PixelPoint, PixelPoint];
+  transcription: string;
+  difficult: boolean;
+}
+
+export interface AnnotationModel {
+  model: string;
+  detector: string;
+  dictionary: string;
+  classes: string[];
+  normalization: "imagenet" | "unit";
+  size: number;
+  height: number;
+}
 
 export interface ExportResult {
   outDir: string;
@@ -311,6 +349,7 @@ export interface ExportResult {
 }
 
 export interface DatasetImportResult {
+  batch: number | null;
   format: string;
   images: number;
   added: number;
@@ -424,6 +463,7 @@ export interface RunInfo {
   engine: string;
   status: RunStatus;
   config: TrainConfig & {
+    displayName?: string;
     classes?: string[];
     /** anns：全部标注数（框、多边形、关键点目标、分类标签合计）；老记录只有 boxes */
     images?: { train: number; val: number; test: number; boxes: number; anns?: number };
@@ -739,15 +779,15 @@ export const api = {
   deleteRun: (id: number) => invoke<void>("delete_run", { id }),
   exportOnnx: (id: number) => invoke<string>("export_onnx", { id }),
   predictImage: (runId: number, imageId: number, conf: number) => invoke<PredResult>("predict_image", { runId, imageId, conf }),
-  prelabelAll: (runId: number, conf: number) => invoke<{ images: number; boxes: number }>("prelabel_all", { runId, conf }),
+  prelabelAll: (runId: number, conf: number, batch: number | null = null) => invoke<{ images: number; boxes: number }>("prelabel_all", { runId, conf, batch }),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
-  splitSummary: () => invoke<SplitSummary>("split_summary"),
-  assignSplits: (ratios: [number, number, number], all: boolean) => invoke<SplitSummary>("assign_splits", { ratios, all }),
+  splitSummary: (batch: number | null = null) => invoke<SplitSummary>("split_summary", { batch }),
+  assignSplits: (ratios: [number, number, number], all: boolean, batch: number | null = null) => invoke<SplitSummary>("assign_splits", { ratios, all, batch }),
   /** split："train" / "val" / "test" / "unset"（只列已标注、已审核的图） */
   listSplitImages: (split: string, offset: number, limit: number) => invoke<ImagePage>("list_split_images", { split, offset, limit }),
   setSplit: (ids: number[], split: "train" | "val" | "test") => invoke<SplitSummary>("set_split", { ids, split }),
   exportDataset: (
-    options: { format: DatasetFormat; outDir: string; onlyReviewed: boolean; ratios: [number, number, number] },
+    options: { format: DatasetFormat; outDir: string; onlyReviewed: boolean; ratios: [number, number, number]; batch?: number | null },
     anonymize: AnonymizeConfig | null = null,
   ) => invoke<ExportResult>("export_dataset", { options, anonymize }),
   importDataset: (dir: string) => invoke<DatasetImportResult>("import_dataset", { dir }),
@@ -762,10 +802,18 @@ export const api = {
   deleteImages: (scope: "ids" | "last" | "all", ids?: number[]) => invoke<number>("delete_images", { scope, ids }),
   listImageIds: (status: string | null, label: number | null = null, batch: number | null = null) =>
     invoke<number[]>("list_image_ids", { status, label, batch }),
-  /** 最近 50 次导入：批次号、张数、时间 */
   listImportBatches: () => invoke<ImportBatch[]>("list_import_batches"),
+  renameImportBatch: (batch: number, name: string) => invoke<void>("rename_import_batch", { batch, name }),
   /** 选中的图的原图复制到一个文件夹：[复制了几张, 失败的] */
   exportImages: (ids: number[], out: string) => invoke<[number, string[]]>("export_images", { ids, out }),
+  annotationModel: () => invoke<AnnotationModel | null>("annotation_model"),
+  ocrReviewItems: (batch: number | null = null) => invoke<OcrReviewItem[]>("ocr_review_items", { batch }),
+  confirmOcrImage: (imageId: number, annotations: Annotation[]) =>
+    invoke<ImageStatus>("confirm_ocr_image", { imageId, annotations }),
+  saveAnnotationModel: (model: AnnotationModel) => invoke<void>("save_annotation_model", { model }),
+  predictAnnotations: (imageId: number | null, batch: number | null = null) =>
+    invoke<{ images: number; failed: number; first_error: string | null }>("predict_annotations", { imageId, batch }),
+  readSemanticMask: (imageId: number, path: string) => invoke<Annotation>("read_semantic_mask", { imageId, path }),
   loadAnnotations: (imageId: number) => invoke<ImageAnnotations>("load_annotations", { imageId }),
   saveAnnotations: (imageId: number, annotations: Annotation[]) =>
     invoke<ImageStatus>("save_annotations", { imageId, annotations }),
@@ -785,10 +833,10 @@ export const api = {
   samSegment: (imageId: number, points: number[][], box: number[] | null) =>
     invoke<SamResult>("sam_segment", { imageId, points, bbox: box }),
   textDetect: (imageId: number, conf: number) => invoke<PredResult>("text_detect", { imageId, conf }),
-  textPrelabelAll: (conf: number) => invoke<{ images: number; boxes: number }>("text_prelabel_all", { conf }),
+  textPrelabelAll: (conf: number, batch: number | null = null) => invoke<{ images: number; boxes: number }>("text_prelabel_all", { conf, batch }),
   aiModels: () => invoke<AiModel[]>("ai_models"),
   aiDetect: (imageId: number, model: string, conf: number) => invoke<PredResult>("ai_detect", { imageId, model, conf }),
-  aiPrelabelAll: (model: string, conf: number) => invoke<{ images: number; boxes: number }>("ai_prelabel_all", { model, conf }),
+  aiPrelabelAll: (model: string, conf: number, batch: number | null = null) => invoke<{ images: number; boxes: number }>("ai_prelabel_all", { model, conf, batch }),
   deleteLabel: (id: number) => invoke<number>("delete_label", { id }),
   /** 标注页：全部图片的 [id, 状态]、合并类别、停止批量预标注 */
   imageStatuses: () => invoke<[number, ImageStatus][]>("image_statuses"),
@@ -955,6 +1003,7 @@ export interface XtUploadResult {
 }
 
 export interface XtPullResult {
+  batch: number | null;
   fetched: number;
   added: number;
   duplicated: number;

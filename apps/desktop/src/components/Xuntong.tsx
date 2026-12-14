@@ -164,7 +164,7 @@ export function XuntongUpload({ run, project }: { run: RunInfo; project: Project
   );
 }
 /** 数据页「更多导入」里：从巡瞳 AI 拉取告警图片 */
-export function XuntongPullModal({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => void }) {
+export function XuntongPullModal({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: (result: XtPullResult) => void }) {
   const { message, modal } = App.useApp();
   const [days, setDays] = useState(7);
   const [model, setModel] = useState<string>("");
@@ -198,7 +198,7 @@ export function XuntongPullModal({ open, onClose, onDone }: { open: boolean; onC
     try {
       const r: XtPullResult = await api.xtPullAlarms({ days, model: model || null, max, withBoxes });
       onClose();
-      onDone();
+      onDone(r);
       modal.success({
         title: t("告警图片已拉回"),
         content: (

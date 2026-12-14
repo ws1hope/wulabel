@@ -32,6 +32,8 @@ export type PageKey = "home" | "data" | "annotate" | "review" | "health" | "trai
 interface AppStore {
   project: ProjectInfo | null;
   page: PageKey;
+  activeBatch: number | null;
+  setActiveBatch: (batch: number | null) => void;
   /** 进入标注页时要打开的图片 */
   focusImageId: number | null;
   /** 体检跳过来时要高亮的框（原图像素坐标） */
@@ -43,7 +45,7 @@ interface AppStore {
   focusRunId: number | null;
   setProject: (p: ProjectInfo | null) => void;
   setPage: (p: PageKey) => void;
-  annotateImage: (id: number, highlight?: Highlight) => void;
+  annotateImage: (id: number, highlight?: Highlight, batch?: number | null) => void;
   /** marks：这批图里每张要叠在图上的提示框（体检的问题位置、评估错例对不上的框） */
   annotateQueue: (ids: number[], name: string, opts?: { from?: "review"; focus?: number; marks?: Record<number, Mark[]> }) => void;
   clearQueue: () => void;
@@ -63,13 +65,16 @@ interface AppStore {
 export const useApp = create<AppStore>((set, get) => ({
   project: null,
   page: "home",
+  activeBatch: null,
+  setActiveBatch: (activeBatch) => set({ activeBatch, queue: null, focusImageId: null }),
   focusImageId: null,
   highlight: null,
   queue: null,
   focusRunId: null,
   // 要看的图不在之前那批（比如上次批量「去标注」留下的）里时，退出那批，免得打开的是别的图
-  annotateImage: (id, highlight) =>
+  annotateImage: (id, highlight, activeBatch = null) =>
     set({
+      activeBatch,
       focusImageId: id,
       page: "annotate",
       highlight: highlight ?? null,
@@ -96,7 +101,7 @@ export const useApp = create<AppStore>((set, get) => ({
     set({ pendingImport: null });
     return dir;
   },
-  setProject: (project) => set({ project, page: project ? "data" : "home", queue: null, focusRunId: null }),
+  setProject: (project) => set({ project, page: project ? "data" : "home", activeBatch: null, queue: null, focusRunId: null }),
   setPage: (page) => set({ page }),
   team: {
     remote: isRemote,

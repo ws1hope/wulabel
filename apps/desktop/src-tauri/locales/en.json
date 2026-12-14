@@ -1,4 +1,10 @@
 {
+  "子项目名称须为 1 到 80 个字符": "The subproject name must be 1 to 80 characters",
+  "找不到子项目": "Subproject not found",
+  "图片不在当前子项目中": "This image is outside the current subproject",
+  "项目任务与标注不匹配": "These annotations do not match the project task",
+  "ONNX 推理依赖的镜像安装失败，改用官方 PyPI：{error}": "Could not install ONNX inference dependencies from the mirror. Retrying with official PyPI: {error}",
+  "镜像源和官方 PyPI 均未能安装 ONNX 推理依赖。官方源错误：{error}": "The mirror and official PyPI both failed to install ONNX inference dependencies. PyPI error: {error}",
   "还没有填巡瞳 AI 的 API Key。请到「设置 → 巡瞳 AI」填写（在巡瞳 AI 控制台的「API Key」页创建）": "No Xuntong AI API key yet. Enter it in \"Settings → Xuntong AI\" (create one on the \"API Key\" page of the Xuntong AI console)",
   "巡瞳 AI 拒绝了请求（{code}）：{detail}。请到「设置」里检查 API Key 和 IP 白名单": "Xuntong AI rejected the request ({code}): {detail}. Check the API key and IP allowlist in \"Settings\"",
   "巡瞳 AI 额度不足或调用太频繁：{detail}": "Xuntong AI quota exceeded or too many requests: {detail}",

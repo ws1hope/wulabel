@@ -181,6 +181,7 @@ pub struct PullOptions {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullResult {
+    pub batch: Option<i64>,
     pub fetched: usize,
     pub added: usize,
     pub duplicated: usize,
@@ -291,6 +292,7 @@ pub fn pull_alarms(
     }
     progress(total * 2, total * 2);
     Ok(PullResult {
+        batch: res.batch,
         fetched: total,
         added: res.added,
         duplicated: res.duplicated,

@@ -217,6 +217,7 @@ pub fn text_prelabel_all(
     rt: &Runtime,
     pr: &Predictor,
     conf: f64,
+    batch: Option<i64>,
     progress: &dyn Fn(usize, usize),
     log: &(dyn Fn(String) + Sync),
 ) -> AppResult<PrelabelResult> {
@@ -224,7 +225,7 @@ pub fn text_prelabel_all(
     ensure_deps(rt, log)?;
     let (qs, ids) = queries(p)?;
     let seg = p.meta.task == "segment";
-    let items = training::prelabel_targets(p)?;
+    let items = training::prelabel_targets(p, batch)?;
     let total = items.len();
     let mut result = PrelabelResult { images: 0, boxes: 0 };
     progress(0, total);

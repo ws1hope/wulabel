@@ -335,7 +335,7 @@ pub fn start(
     let ds = dir.join("dataset");
     // 分类项目导出分类文件夹，其他任务导出 COCO（框、多边形、关键点都在里面）
     let format = if crate::project::is_classify(&p.meta.task) { Format::Cls } else { Format::Coco };
-    let opts = ExportOptions { format, out_dir: ds.clone(), only_reviewed: cfg.only_reviewed, ratios: cfg.ratios, copy_files: false, skip_classes: cfg.skip_classes.clone() };
+    let opts = ExportOptions { batch: None, format, out_dir: ds.clone(), only_reviewed: cfg.only_reviewed, ratios: cfg.ratios, copy_files: false, skip_classes: cfg.skip_classes.clone() };
     let res = match cfg.version {
         Some(v) => dataset::export_version(&p, v, &opts, prepare),
         None => dataset::export(&p, &opts, prepare),
@@ -364,7 +364,7 @@ pub fn start(
     // Ultralytics 训练检测、分割、关键点用 YOLO 格式（再导一份，划分和上面一样）；分类直接用分类文件夹。COCO 那份留给评估
     let ds_yolo = dir.join("dataset_yolo");
     if ultra && !crate::project::is_classify(&p.meta.task) {
-        let yopts = ExportOptions { format: Format::Yolo, out_dir: ds_yolo.clone(), only_reviewed: cfg.only_reviewed, ratios: cfg.ratios, copy_files: false, skip_classes: cfg.skip_classes.clone() };
+        let yopts = ExportOptions { batch: None, format: Format::Yolo, out_dir: ds_yolo.clone(), only_reviewed: cfg.only_reviewed, ratios: cfg.ratios, copy_files: false, skip_classes: cfg.skip_classes.clone() };
         match cfg.version {
             Some(v) => dataset::export_version(&p, v, &yopts, &|_, _| {}),
             None => dataset::export(&p, &yopts, &|_, _| {}),
@@ -663,6 +663,7 @@ struct ServeProc {
 #[derive(Default)]
 pub struct Predictor {
     proc: Mutex<Option<ServeProc>>,
+    onnx: Mutex<Option<ServeProc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -761,9 +762,12 @@ pub fn parse_pred(v: &serde_json::Value) -> RawPred {
 
 impl Predictor {
     pub fn shutdown(&self) {
-        if let Some(mut s) = self.proc.lock().take() {
-            let _ = writeln!(s.stdin, "{{\"cmd\":\"quit\"}}");
-            let _ = s.child.kill();
+        for proc in [&self.proc, &self.onnx] {
+            if let Some(mut s) = proc.lock().take() {
+                let _ = writeln!(s.stdin, "{{\"cmd\":\"quit\"}}");
+                let _ = s.child.kill();
+                let _ = s.child.wait();
+            }
         }
     }
 
@@ -775,10 +779,13 @@ impl Predictor {
         req: &serde_json::Value,
         on_event: &mut dyn FnMut(&serde_json::Value),
     ) -> AppResult<serde_json::Value> {
-        let mut guard = self.proc.lock();
+        let is_onnx = req["cmd"] == "predict" && req["weights"].as_str()
+            .is_some_and(|path| Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("onnx")));
+        let (proc, worker) = if is_onnx { (&self.onnx, "serve-onnx") } else { (&self.proc, "serve") };
+        let mut guard = proc.lock();
         let alive = guard.as_mut().map(|s| matches!(s.child.try_wait(), Ok(None))).unwrap_or(false);
         if !alive {
-            let mut c = rt.worker(&["serve"])?;
+            let mut c = rt.worker(&[worker])?;
             c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
             let mut child = c.spawn().map_err(|e| msg(t!("无法启动推理进程：{e}", e = e)))?;
             let stdin = child.stdin.take().unwrap();
@@ -1053,7 +1060,7 @@ mod tests {
         let pr = Predictor::default();
         let boxes = predict_one(&p, &rt, &pr, id, 1, 0.05).unwrap();
         eprintln!("预测：{boxes:?}");
-        let r = prelabel_all(&p, &rt, &pr, id, 0.05, &|_, _| {}).unwrap();
+        let r = prelabel_all(&p, &rt, &pr, id, 0.05, None, &|_, _| {}).unwrap();
         eprintln!("预标注：{r:?}");
         // 预标注的图仍是未标注
         let st: String = p.conn.lock().query_row("SELECT status FROM images WHERE id = 20", [], |r| r.get(0)).unwrap();
@@ -1280,13 +1287,14 @@ pub fn prelabel_stopped() -> bool {
 }
 
 /// 批量预标注的对象：「未标注」且没有任何标注的图（id, 图片文件）
-pub fn prelabel_targets(p: &Project) -> AppResult<Vec<(i64, PathBuf)>> {
+pub fn prelabel_targets(p: &Project, batch: Option<i64>) -> AppResult<Vec<(i64, PathBuf)>> {
     let conn = p.conn.lock();
     let mut stmt = conn.prepare(
         "SELECT id, path FROM images WHERE status = 'todo'
+         AND (?1 IS NULL OR batch = ?1)
          AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.image_id = images.id) ORDER BY id",
     )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = stmt.query_map([batch], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
     let v = rows.map(|r| r.map(|(id, path)| (id, p.resolve(&path)))).collect::<Result<_, _>>()?;
     Ok(v)
 }
@@ -1298,11 +1306,12 @@ pub fn prelabel_all(
     pr: &Predictor,
     run_id: i64,
     conf: f64,
+    batch: Option<i64>,
     progress: &dyn Fn(usize, usize),
 ) -> AppResult<PrelabelResult> {
     prelabel_stop(false);
     let w = weights_of(p, run_id)?;
-    let items = prelabel_targets(p)?;
+    let items = prelabel_targets(p, batch)?;
     let total = items.len();
     let mut result = PrelabelResult { images: 0, boxes: 0 };
     let mut map: Option<Vec<i64>> = None;

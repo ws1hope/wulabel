@@ -14,7 +14,7 @@ pub const DB_FILE: &str = "annotations.db";
 pub const IMAGES_DIR: &str = "images";
 pub const THUMBS_DIR: &str = ".cache/thumbs";
 const FORMAT_VERSION: u32 = 1;
-const TASKS: [&str; 5] = ["detect", "segment", "classify", "multilabel", "pose"];
+const TASKS: [&str; 7] = ["detect", "segment", "classify", "multilabel", "pose", "semantic", "ocr"];
 
 /// 图像分类（单标签、多标签）：整图打类别，没有框
 pub fn is_classify(task: &str) -> bool {

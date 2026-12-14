@@ -20,6 +20,8 @@ interface Values {
 /** 每种任务的常见场景（教程「怎么选任务类型」那张表） */
 const taskExample = (task: Task) =>
   ({
+    semantic: t("例：道路、植被、建筑的像素级分类"),
+    ocr: t("例：票据、标签和序列号的文本标注"),
     detect: t("例：安全帽、反光衣、人员计数，烟火、车辆、行人"),
     segment: t("例：积水、漏油的范围和面积，裂纹、划痕的形状"),
     classify: t("例：良品 / 不良品，仪表正常 / 异常，白天 / 夜间"),
@@ -143,7 +145,7 @@ export default function NewProjectModal({
         >
           <Radio.Group style={{ width: "100%" }}>
             <Space direction="vertical" style={{ width: "100%" }}>
-              {TASKS.map((tk) => (
+              {TASKS.filter((tk) => ["detect", "segment", "semantic", "ocr"].includes(tk.value)).map((tk) => (
                 <Radio key={tk.value} value={tk.value}>
                   <b>{tk.name}</b> <span className="muted">· {tk.desc}</span>
                   <span className="dim" style={{ display: "block", fontSize: 12 }}>
