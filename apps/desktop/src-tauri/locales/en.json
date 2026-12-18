@@ -1,4 +1,8 @@
 {
+  "四点框无效，请检查顶点顺序和大小": "Invalid quad. Check the corner order and size.",
+  "识别模型未返回结果": "The recognition model returned no result",
+  "请选择有效的定位 ONNX 模型文件": "Choose a valid localization ONNX model",
+  "YOLO 定位置信度须在 0.01 到 1 之间": "YOLO localization confidence must be between 0.01 and 1",
   "子项目名称须为 1 到 80 个字符": "The subproject name must be 1 to 80 characters",
   "找不到子项目": "Subproject not found",
   "图片不在当前子项目中": "This image is outside the current subproject",

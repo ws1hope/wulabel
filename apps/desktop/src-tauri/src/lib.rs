@@ -109,6 +109,8 @@ pub fn run() {
             commands::confirm_ocr_image,
             commands::save_annotation_model,
             commands::predict_annotations,
+            commands::ocr_crop_preview,
+            commands::recognize_ocr_crop,
             commands::read_semantic_mask,
             commands::import_onnx,
             commands::update_external,

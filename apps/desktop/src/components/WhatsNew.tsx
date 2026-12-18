@@ -44,7 +44,7 @@ export default function WhatsNew() {
   const close = () => setNotes([]);
   return (
     <Modal
-      title={t("Wulabel 已更新到 v{version}", { version: current })}
+      title={t("咪哆标注 已更新到 v{version}", { version: current })}
       open={notes.length > 0}
       onCancel={close}
       footer={<Button type="primary" onClick={close}>{t("知道了")}</Button>}

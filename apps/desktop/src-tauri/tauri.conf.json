@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Wulabel",
+  "productName": "咪哆标注",
   "version": "0.6.12",
   "identifier": "com.xiaowuiot.wulabel",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Wulabel",
+        "title": "咪哆标注",
         "width": 1440,
         "height": 900,
         "minWidth": 1100,

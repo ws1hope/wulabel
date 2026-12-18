@@ -59,7 +59,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       body: JSON.stringify(args ?? {}),
     });
   } catch {
-    throw t("连不上发起人的 Wulabel，请检查网络，或确认发起人还开着协作");
+    throw t("连不上发起人的 咪哆标注，请检查网络，或确认发起人还开着协作");
   }
   let j: unknown = null;
   try {
@@ -72,7 +72,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
     authLost?.();
     throw errOf(t("登录已失效，请重新登录"));
   }
-  if (!r.ok) throw errOf(r.status === 503 ? t("发起人的 Wulabel 现在不在线") : t("请求失败（{status}）", { status: r.status }));
+  if (!r.ok) throw errOf(r.status === 503 ? t("发起人的 咪哆标注 现在不在线") : t("请求失败（{status}）", { status: r.status }));
   return j as T;
 }
 

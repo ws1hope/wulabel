@@ -73,7 +73,7 @@ jobs:
         with:
           projectPath: apps/desktop
           tagName: v__VERSION__
-          releaseName: Wulabel v__VERSION__
+          releaseName: 咪哆标注 v__VERSION__
           releaseBody: 下载说明见官网 https://wulabel.xiaowuiot.com
           releaseDraft: true
           prerelease: false

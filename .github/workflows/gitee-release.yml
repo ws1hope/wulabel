@@ -37,7 +37,7 @@ jobs:
         run: |
           V="${TAG#v}"
           mkdir dist
-          for f in "Wulabel_${V}_x64-setup.exe" "Wulabel_${V}_universal.dmg" "Wulabel_${V}_amd64.deb" "Wulabel_${V}_arm64.deb"; do
+          for f in "*_${V}_x64-setup.exe" "*_${V}_universal.dmg" "*_${V}_amd64.deb" "*_${V}_arm64.deb"; do
             gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$f" -D dist
           done
           ls -la dist

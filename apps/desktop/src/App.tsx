@@ -29,6 +29,7 @@ import DownloadProgress from "./components/DownloadProgress";
 import html2canvas from "html2canvas";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { t } from "./i18n";
+import { AppBrand } from "./components/AppBrand";
 
 const NAV: { key: PageKey; label: string; icon: ReactNode; needProject: boolean }[] = [
   { key: "home", label: t("项目"), icon: <HomeOutlined />, needProject: false },
@@ -73,7 +74,7 @@ export default function App() {
           const key = "wulabel-update";
           notification.info({
             key,
-            message: t("Wulabel 有新版本 v{version}", { version: u.latest }),
+            message: t("咪哆标注 有新版本 v{version}", { version: u.latest }),
             description: (
               <div>
                 <div>
@@ -301,9 +302,7 @@ export default function App() {
   return (
     <div className="app">
       <header className="top">
-        <div className="logo">
-          <b>◆</b> Wulabel <span className="dim" style={{ fontSize: 11, fontWeight: 400, marginLeft: 6 }}>by 小物学长</span>
-        </div>
+        <AppBrand />
         <div className="crumb">
           {project ? (
             <>

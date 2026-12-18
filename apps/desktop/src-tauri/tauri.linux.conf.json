@@ -1,4 +1,5 @@
 {
+  "productName": "MidoAnnotation",
   "bundle": {
     "targets": ["deb", "appimage"]
   }

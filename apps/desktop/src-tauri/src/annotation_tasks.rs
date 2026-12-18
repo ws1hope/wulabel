@@ -20,11 +20,22 @@ pub fn is_special(task: &str) -> bool {
     matches!(task, "semantic" | "ocr")
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrDetector {
+    Whole,
+    Db,
+    YoloDetect,
+    YoloSegment,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Model {
     pub model: String,
     pub detector: String,
+    pub detector_type: Option<OcrDetector>,
+    pub detector_confidence: f64,
     pub dictionary: String,
     pub classes: Vec<String>,
     pub normalization: String,
@@ -37,6 +48,8 @@ impl Default for Model {
         Self {
             model: String::new(),
             detector: String::new(),
+            detector_type: None,
+            detector_confidence: 0.25,
             dictionary: String::new(),
             classes: vec![],
             normalization: "imagenet".into(),
@@ -138,7 +151,7 @@ fn check_model(task: &str, m: &Model) -> AppResult<()> {
         let path = Path::new(s);
         path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
     };
-    if !is_onnx(&m.model) || (task == "ocr" && !m.detector.is_empty() && !is_onnx(&m.detector)) {
+    if !is_onnx(&m.model) {
         return Err(msg(t!("请选择有效的 ONNX 模型文件")));
     }
     if !(32..=4096).contains(&m.size) || !(8..=256).contains(&m.height) {
@@ -152,8 +165,19 @@ fn check_model(task: &str, m: &Model) -> AppResult<()> {
         {
             return Err(msg(t!("请按模型顺序填写互不重复的前景类别（最多 255 类）")));
         }
-    } else if !Path::new(&m.dictionary).is_file() {
-        return Err(msg(t!("请选择 OCR 字符字典")));
+    } else {
+        let detector = m.detector_type.unwrap_or(if m.detector.is_empty() { OcrDetector::Whole } else { OcrDetector::Db });
+        if !matches!(detector, OcrDetector::Whole) && !is_onnx(&m.detector) {
+            return Err(msg(t!("请选择有效的定位 ONNX 模型文件")));
+        }
+        if matches!(detector, OcrDetector::YoloDetect | OcrDetector::YoloSegment)
+            && !(0.01..=1.0).contains(&m.detector_confidence)
+        {
+            return Err(msg(t!("YOLO 定位置信度须在 0.01 到 1 之间")));
+        }
+        if !Path::new(&m.dictionary).is_file() {
+            return Err(msg(t!("请选择 OCR 字符字典")));
+        }
     }
     Ok(())
 }
@@ -240,12 +264,7 @@ pub fn predict(
     } else {
         vec![]
     };
-    let cache = p.root.join(".cache");
-    fs::create_dir_all(&cache)?;
-    let mut nonce = [0u8; 12];
-    getrandom::getrandom(&mut nonce).map_err(|e| msg(e.to_string()))?;
-    let filename = nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let path = cache.join(format!("annotation-{filename}.json"));
+    let path = annotation_request_path(p)?;
     let input = serde_json::json!({
         "task": p.meta.task, "model": config,
         "images": targets.iter().map(|(id, path)| serde_json::json!({"id": id, "path": path})).collect::<Vec<_>>(),
@@ -298,6 +317,61 @@ pub fn predict(
     let _ = fs::remove_file(path);
     report?;
     Ok(result)
+}
+
+fn annotation_request_path(p: &Project) -> AppResult<PathBuf> {
+    let cache = p.root.join(".cache");
+    fs::create_dir_all(&cache)?;
+    let mut nonce = [0u8; 12];
+    getrandom::getrandom(&mut nonce).map_err(|e| msg(e.to_string()))?;
+    let filename = nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    Ok(cache.join(format!("annotation-{filename}.json")))
+}
+
+fn region_crop(p: &Project, id: i64, points: [[f64; 2]; 4]) -> AppResult<(TextCrop, image::RgbImage)> {
+    if p.meta.task != "ocr" {
+        return Err(msg(t!("项目任务与标注不匹配")));
+    }
+    let source = crate::images::decode(&image_path(p, id)?)?.into_rgb8();
+    let crop = TextCrop::for_image(points, source.width(), source.height())
+        .ok_or_else(|| msg(t!("四点框无效，请检查顶点顺序和大小")))?;
+    Ok((crop, source))
+}
+
+pub fn crop_preview(p: &Project, id: i64, points: [[f64; 2]; 4]) -> AppResult<Vec<u8>> {
+    let (crop, source) = region_crop(p, id, points)?;
+    let scale = (960. / f64::from(crop.width.max(crop.height))).min(1.);
+    let width = (f64::from(crop.width) * scale).round() as u32;
+    let height = (f64::from(crop.height) * scale).round() as u32;
+    let preview = image::DynamicImage::ImageRgb8(crop.render(&source, width.max(2), height.max(2)));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    preview.write_to(&mut bytes, image::ImageFormat::Png)?;
+    Ok(bytes.into_inner())
+}
+
+pub fn recognize_crop(p: &Project, rt: &Runtime, id: i64, points: [[f64; 2]; 4]) -> AppResult<String> {
+    let (crop, source) = region_crop(p, id, points)?;
+    let mut config = model(p)?.ok_or_else(|| msg(t!("请先配置 ONNX 模型")))?;
+    config.detector_type = Some(OcrDetector::Whole);
+    config.detector.clear();
+    check_model("ocr", &config)?;
+    let path = annotation_request_path(p)?;
+    let png = path.with_extension("png");
+    let result = (|| {
+        crop.apply(&source).save(&png)?;
+        let request = serde_json::json!({ "task": "ocr-recognize-crop", "model": config, "crop": png });
+        fs::write(&path, serde_json::to_vec(&request)?)?;
+        let mut text = None;
+        evaltools::worker_events(rt, &["annotation-infer", &path.to_string_lossy()], &mut |event| {
+            if event["type"] == "ocr-text" {
+                text = event["text"].as_str().map(String::from);
+            }
+        }, None)?;
+        text.ok_or_else(|| msg(t!("识别模型未返回结果")))
+    })();
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(png);
+    result
 }
 
 pub fn import_ocr(p: &Project, dir: &Path, progress: &(dyn Fn(usize, usize) + Sync)) -> AppResult<crate::dataset_import::DatasetImportResult> {
@@ -371,6 +445,17 @@ struct TextCrop {
 }
 
 impl TextCrop {
+    fn for_image(points: [[f64; 2]; 4], width: u32, height: u32) -> Option<Self> {
+        if points.iter().any(|[x, y]| {
+            !x.is_finite() || !y.is_finite() || *x < 0. || *y < 0. || *x > f64::from(width) || *y > f64::from(height)
+        }) {
+            return None;
+        }
+        let max_x = f64::from(width.saturating_sub(1));
+        let max_y = f64::from(height.saturating_sub(1));
+        Self::new(points.map(|[x, y]| [x.min(max_x), y.min(max_y)]))
+    }
+
     fn new(points: [[f64; 2]; 4]) -> Option<Self> {
         let edge = |i: usize| {
             let a = points[i % 4];
@@ -406,10 +491,14 @@ impl TextCrop {
     }
 
     fn apply(&self, source: &image::RgbImage) -> image::RgbImage {
+        self.render(source, self.width, self.height)
+    }
+
+    fn render(&self, source: &image::RgbImage, width: u32, height: u32) -> image::RgbImage {
         let (max_x, max_y) = ((source.width() - 1) as f64, (source.height() - 1) as f64);
-        image::RgbImage::from_fn(self.width, self.height, |x, y| {
-            let u = f64::from(x) / f64::from(self.width - 1);
-            let v = f64::from(y) / f64::from(self.height - 1);
+        image::RgbImage::from_fn(width, height, |x, y| {
+            let u = f64::from(x) / f64::from(width - 1);
+            let v = f64::from(y) / f64::from(height - 1);
             let scale = self.warp[0] * u + self.warp[1] * v + 1.;
             let at = |[a, b, c]: [f64; 3], max| ((a * u + b * v + c) / scale).clamp(0., max) as f32;
             image::imageops::interpolate_bilinear(source, at(self.x, max_x), at(self.y, max_y))
@@ -439,8 +528,7 @@ fn export_recognition(
                 return Err(msg(t!("图片「{name}」的第 {n} 个文字框含制表符或换行，无法写入识别清单",
                     name = image.name, n = index + 1)));
             }
-            let points = region.points.map(|[x, y]| [x.min(f64::from(image.width.saturating_sub(1))), y.min(f64::from(image.height.saturating_sub(1)))]);
-            let crop = TextCrop::new(points).ok_or_else(|| msg(t!(
+            let crop = TextCrop::for_image(region.points, image.width, image.height).ok_or_else(|| msg(t!(
                 "图片「{name}」的第 {n} 个四点框无效，请检查顶点顺序和大小", name = image.name, n = index + 1
             )))?;
             if stem.contains(['\t', '\r', '\n']) {
@@ -754,6 +842,30 @@ mod tests {
         for line in lines {
             assert!(opts.out_dir.join(line.split_once('\t').unwrap().0).is_file());
         }
+        drop(project);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn ocr_crop_preview_follows_the_unsaved_corner_order() {
+        let (base, project) = fixture("ocr", "ocr-crop-preview");
+        let source = base.join("orientation.png");
+        let raster = RgbImage::from_fn(16, 12, |x, y| Rgb([x as u8 * 10, y as u8 * 15, 0]));
+        raster.save(&source).unwrap();
+        let (_, mapping) = images::import_mapped(&project, std::slice::from_ref(&source), true, &|_, _| {}).unwrap();
+        let id = mapping[&source];
+        let points = [[4., 2.], [12., 3.], [11., 9.], [3., 8.]];
+
+        let preview = image::load_from_memory(&crop_preview(&project, id, points).unwrap()).unwrap().into_rgb8();
+        let (crop, source) = region_crop(&project, id, points).unwrap();
+        assert_eq!(preview, crop.apply(&source));
+        let rotated = [points[2], points[3], points[0], points[1]];
+        let preview = image::load_from_memory(&crop_preview(&project, id, rotated).unwrap()).unwrap().into_rgb8();
+        assert_eq!(preview.get_pixel(0, 0), raster.get_pixel(11, 9));
+        assert_eq!(preview.get_pixel(preview.width() - 1, preview.height() - 1), raster.get_pixel(4, 2));
+        assert!(crop_preview(&project, id, [points[0], points[2], points[1], points[3]]).is_err());
+        assert!(annotations::load(&project, id).unwrap().annotations.is_empty());
+
         drop(project);
         fs::remove_dir_all(base).unwrap();
     }

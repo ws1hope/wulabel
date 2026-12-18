@@ -87,6 +87,33 @@
 
 .ocr-region-editor { max-height: clamp(235px, 58vh, 780px); }
 
+.ocr-region-row { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.ocr-region-row:last-child { border-bottom: 0; }
+.ocr-region-text {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+}
+.ocr-region-crop-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 0 4px;
+}
+.ocr-region-crop {
+  display: grid;
+  place-items: center;
+  min-height: 64px;
+  padding: 4px;
+  margin-bottom: 2px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.ocr-region-crop img { display: block; width: 100%; height: 68px; object-fit: contain; }
+
 .ocr-queue {
   display: flex;
   flex-direction: column;

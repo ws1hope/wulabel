@@ -325,9 +325,13 @@ export interface TextRegion {
   difficult: boolean;
 }
 
+export type OcrDetector = "whole" | "db" | "yolo_detect" | "yolo_segment";
+
 export interface AnnotationModel {
   model: string;
   detector: string;
+  detector_type?: OcrDetector | null;
+  detector_confidence?: number;
   dictionary: string;
   classes: string[];
   normalization: "imagenet" | "unit";
@@ -807,6 +811,10 @@ export const api = {
   /** 选中的图的原图复制到一个文件夹：[复制了几张, 失败的] */
   exportImages: (ids: number[], out: string) => invoke<[number, string[]]>("export_images", { ids, out }),
   annotationModel: () => invoke<AnnotationModel | null>("annotation_model"),
+  ocrCropPreview: (imageId: number, points: TextRegion["points"]) =>
+    invoke<ArrayBuffer>("ocr_crop_preview", { imageId, points }),
+  recognizeOcrCrop: (imageId: number, points: TextRegion["points"]) =>
+    invoke<string>("recognize_ocr_crop", { imageId, points }),
   ocrReviewItems: (batch: number | null = null) => invoke<OcrReviewItem[]>("ocr_review_items", { batch }),
   confirmOcrImage: (imageId: number, annotations: Annotation[]) =>
     invoke<ImageStatus>("confirm_ocr_image", { imageId, annotations }),

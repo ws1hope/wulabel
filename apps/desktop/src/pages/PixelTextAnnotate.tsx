@@ -6,11 +6,13 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "../transport";
 import {
   Annotation, AnnotationModel, api, errText, ImageAnnotations, imageUrl, ImportProgress,
-  ImportBatch, Label, MaskRun, OcrReviewItem, PixelPoint, ProjectInfo, TextRegion,
+  ImportBatch, Label, MaskRun, OcrDetector, OcrReviewItem, PixelPoint, ProjectInfo, TextRegion,
 } from "../api";
 import { useApp } from "../store";
 import { t } from "../i18n";
 import ProjectBatchSelect from "../components/ProjectBatchSelect";
+import OcrCropPreview from "./OcrCropPreview";
+import { dragOcrQuad, hitOcrQuad, type Quad } from "./ocrQuadGeometry";
 import OcrReviewQueue, { matchesReviewFilter, type ReviewFilter } from "./OcrReviewQueue";
 import "./ocr-review.css";
 
@@ -39,21 +41,34 @@ function encodeMask(values: Uint32Array): MaskRun[] {
 }
 
 const defaultModel = (ocr: boolean): AnnotationModel => ({
-  model: "", detector: "", dictionary: "", classes: [], normalization: "imagenet", size: ocr ? 320 : 512, height: 48,
+  model: "", detector: "", detector_type: "whole", detector_confidence: 0.25, dictionary: "", classes: [], normalization: "imagenet", size: ocr ? 320 : 512, height: 48,
 });
+
+const detectorType = (model: AnnotationModel | null): OcrDetector =>
+  model?.detector_type ?? (model?.detector ? "db" : "whole");
 
 const fullFrame = ({ width, height }: ImageAnnotations): TextRegion["points"] => [
   [0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1],
 ];
 
-const isFullFrame = (image: ImageAnnotations, region: TextRegion) => fullFrame(image).every(([x, y]) =>
-  region.points.some(([px, py]) => Math.abs(px - x) <= 1 && Math.abs(py - y) <= 1)
-);
+const isFullFrame = (image: ImageAnnotations, region: TextRegion) => fullFrame(image).every(([x, y], i) => {
+  const [px, py] = region.points[i];
+  return Math.abs(px - x) <= 1 && Math.abs(py - y) <= 1;
+});
 
 const summarize = (item: OcrReviewItem, regions: TextRegion[]): OcrReviewItem => ({
   ...item, regions: regions.length, text: (regions[0]?.transcription ?? "").slice(0, 90),
   difficult: regions.some((region) => region.difficult),
 });
+
+type QuadDrag = {
+  pointerId: number;
+  region: number;
+  vertex: number | null;
+  origin: PixelPoint;
+  original: Quad;
+  preview: Quad;
+};
 
 export default function PixelTextAnnotate({ project }: { project: ProjectInfo }) {
   const ocr = project.task === "ocr";
@@ -85,6 +100,7 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
   const [drawingBox, setDrawingBox] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [working, setWorking] = useState(false);
+  const [recognizing, setRecognizing] = useState<number | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [editingModel, setEditingModel] = useState(false);
   const [configured, setConfigured] = useState<AnnotationModel | null>(null);
@@ -93,6 +109,7 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
   const raster = useRef<Uint32Array | null>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
   const lastPoint = useRef<PixelPoint | null>(null);
+  const quadDrag = useRef<QuadDrag | null>(null);
   const imageId = ids[index];
 
   useEffect(() => {
@@ -143,7 +160,7 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
   }, [project.path, message, ocr, batch]);
 
   const switchBatch = (next: number | null) => {
-    if (working || saving.current || next === batch) return;
+    if (working || saving.current || quadDrag.current || next === batch) return;
     const switchScope = () => {
       setLoadingBatch(true);
       setImage(null);
@@ -164,6 +181,7 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
   };
 
   const useImage = useCallback((current: ImageAnnotations) => {
+    quadDrag.current = null;
     const draft = ocr ? drafts.current.get(current.id) : undefined;
     raster.current = ocr ? null : decodeMask(current.annotations.find((a) => a.type === "mask"), current.width, current.height);
     setImage(current);
@@ -238,7 +256,22 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
         ctx.fill();
       }
     };
-    regions.forEach((r, i) => draw(r.points, i === selected ? "#e7a33e" : "#27d09c", true));
+    const drawRegion = (region: TextRegion, i: number) => {
+      const drag = quadDrag.current;
+      const corners = drag?.region === i ? drag.preview : region.points;
+      const color = i === selected ? "#e7a33e" : "#27d09c";
+      draw(corners, color, true);
+      const x = Math.min(Math.max(0, corners[0][0]), Math.max(0, canvas.width - 26 * unit));
+      const y = Math.min(Math.max(14 * unit, corners[0][1]), canvas.height - 2 * unit);
+      const caption = String(i + 1);
+      ctx.font = `bold ${12 * unit}px sans-serif`;
+      ctx.strokeStyle = "#15171b";
+      ctx.lineWidth = 3 * unit;
+      ctx.strokeText(caption, x + 3 * unit, y);
+      ctx.fillText(caption, x + 3 * unit, y);
+    };
+    regions.forEach((r, i) => { if (i !== selected) drawRegion(r, i); });
+    if (selected != null && regions[selected]) drawRegion(regions[selected], selected);
     draw(points, "#e7a33e", false);
   }, [image, ocr, points, regions, renderMask, selected]);
 
@@ -251,8 +284,8 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
   const visibleItems = reviewItems.filter((item) => matchesReviewFilter(item, filter));
   const previousId = [...visibleItems].reverse().find((item) => item.id < imageId)?.id;
   const nextId = visibleItems.find((item) => item.id > imageId)?.id;
-  const canUseQuick = ocr && image != null && (regions.length === 0 ? !configured?.detector
-    : regions.length === 1 && isFullFrame(image, regions[0]));
+  const canUseQuick = ocr && image != null && detectorType(configured) === "whole"
+    && (regions.length === 0 || (regions.length === 1 && isFullFrame(image, regions[0])));
   const quick = canUseQuick && !boxEditor;
 
   useEffect(() => {
@@ -260,7 +293,7 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
   }, [quick, image?.id, working, editingModel]);
 
   const go = (next: number) => {
-    if (working || next < 0 || next >= ids.length || next === index) return;
+    if (working || quadDrag.current || next < 0 || next >= ids.length || next === index) return;
     if (ocr) {
       if (dirty && image) drafts.current.set(image.id, regions);
       setImage(null);
@@ -280,12 +313,19 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
     if (items.length && !items.some((item) => item.id === imageId)) goTo(items[0].id);
   };
 
-  const pointerPoint = (event: CanvasPointerEvent<HTMLCanvasElement>): PixelPoint => {
+  const pointerPosition = (event: CanvasPointerEvent<HTMLCanvasElement>) => {
     const canvas = event.currentTarget;
     const rect = canvas.getBoundingClientRect();
+    const scale: PixelPoint = [canvas.width / Math.max(1, rect.width), canvas.height / Math.max(1, rect.height)];
+    const point: PixelPoint = [(event.clientX - rect.left) * scale[0], (event.clientY - rect.top) * scale[1]];
+    return { point, scale };
+  };
+
+  const pointerPoint = (event: CanvasPointerEvent<HTMLCanvasElement>): PixelPoint => {
+    const { point: [x, y] } = pointerPosition(event);
     return [
-      Math.max(0, Math.min(canvas.width - 1, (event.clientX - rect.left) / rect.width * canvas.width)),
-      Math.max(0, Math.min(canvas.height - 1, (event.clientY - rect.top) / rect.height * canvas.height)),
+      Math.max(0, Math.min(event.currentTarget.width - 1, x)),
+      Math.max(0, Math.min(event.currentTarget.height - 1, y)),
     ];
   };
 
@@ -319,7 +359,7 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
   };
 
   const onPointerDown = (event: CanvasPointerEvent<HTMLCanvasElement>) => {
-    if (working || event.button !== 0) return;
+    if (working || quadDrag.current || event.button !== 0) return;
     const point = pointerPoint(event);
     if (!ocr) {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -343,11 +383,59 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
         setPoints([]);
         setDirty(true);
       }
+    } else {
+      const { point: origin, scale } = pointerPosition(event);
+      const hit = hitOcrQuad(regions, selected, origin, scale);
+      setSelected(hit?.region ?? null);
+      if (!hit) return;
+      const original = regions[hit.region].points;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      event.currentTarget.style.cursor = hit.vertex == null ? "grabbing" : "move";
+      quadDrag.current = { ...hit, origin, original, preview: original, pointerId: event.pointerId };
+    }
+  };
+
+  const movePointer = (event: CanvasPointerEvent<HTMLCanvasElement>) => {
+    if (!ocr) {
+      if (lastPoint.current) paint(pointerPoint(event));
+      return;
+    }
+    const canvas = event.currentTarget;
+    const { point, scale } = pointerPosition(event);
+    const drag = quadDrag.current;
+    if (drag) {
+      if (event.pointerId !== drag.pointerId) return;
+      const delta: PixelPoint = [point[0] - drag.origin[0], point[1] - drag.origin[1]];
+      const next = dragOcrQuad(drag.original, drag.vertex, delta, canvas.width, canvas.height);
+      if (next) {
+        drag.preview = next;
+        renderOverlay();
+      }
+      return;
+    }
+    const hit = working || drawingBox || vertex != null ? null : hitOcrQuad(regions, selected, point, scale);
+    canvas.style.cursor = hit ? (hit.vertex == null ? "grab" : "move") : "crosshair";
+  };
+
+  const finishPointer = (event: CanvasPointerEvent<HTMLCanvasElement>, commit: boolean) => {
+    if (!ocr) {
+      lastPoint.current = null;
+      return;
+    }
+    const drag = quadDrag.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (commit) movePointer(event);
+    quadDrag.current = null;
+    event.currentTarget.style.cursor = "crosshair";
+    if (commit && drag.preview.some(([x, y], i) => x !== drag.original[i][0] || y !== drag.original[i][1])) {
+      editRegion(drag.region, { points: drag.preview });
+    } else {
+      renderOverlay();
     }
   };
 
   const save = async (advance = false) => {
-    if (!image || image.id !== imageId || working || saving.current) return;
+    if (!image || image.id !== imageId || working || saving.current || quadDrag.current) return;
     saving.current = true;
     setWorking(true);
     try {
@@ -399,7 +487,7 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
   };
 
   const removeCurrent = () => {
-    if (!ocr || !image || image.id !== imageId || working || saving.current) return;
+    if (!ocr || !image || image.id !== imageId || working || saving.current || quadDrag.current) return;
     const id = image.id;
     modal.confirm({
       title: t("删除当前图片？"),
@@ -498,6 +586,8 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
       if (ocr) setQueue(await api.ocrReviewItems(batch));
       if (result.failed > 0) {
         message.warning(t("已预标注 {ok} 张，失败 {failed} 张：{error}", { ok: result.images, failed: result.failed, error: result.first_error ?? "" }));
+      } else if (!allPending && result.images === 0 && ocr && detectorType(configured) !== "whole") {
+        message.info(t("未定位到可识别的区域"));
       } else {
         message.success(t("已预标注 {n} 张", { n: result.images }));
       }
@@ -509,12 +599,36 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
     }
   };
 
+  const recognizeRegion = async (i: number) => {
+    if (!image || image.id !== imageId || !configured || working || saving.current || quadDrag.current || !regions[i]) return;
+    saving.current = true;
+    setRecognizing(i);
+    setWorking(true);
+    try {
+      const text = await api.recognizeOcrCrop(image.id, regions[i].points);
+      if (text.trim()) {
+        editRegion(i, { transcription: text });
+      } else {
+        message.info(t("未识别到文字"));
+      }
+    } catch (error) {
+      message.error(errText(error));
+    } finally {
+      setWorking(false);
+      setRecognizing(null);
+      saving.current = false;
+    }
+  };
+
   const openModel = () => {
     const initial = configured ?? defaultModel(ocr);
-    setModel(initial);
+    setModel({ ...initial, detector_type: detectorType(initial), detector_confidence: initial.detector_confidence ?? 0.25 });
     setClasses(initial.classes.join("\n"));
     setEditingModel(true);
   };
+  const localization = detectorType(model);
+  const yolo = localization === "yolo_detect" || localization === "yolo_segment";
+  const canSaveModel = !!model.model && (!ocr || (!!model.dictionary && (localization === "whole" || !!model.detector)));
   const canPredict = !working && !dirty && !!configured;
   const canPredictCurrent = canPredict && image?.status === "todo" && image.annotations.length === 0;
   const progressBar = progress && <Progress size="small" percent={progress.total ? Math.round(progress.done * 100 / progress.total) : 0} status="active" />;
@@ -530,9 +644,10 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
         aria-label={ocr ? t("文字标注画布") : t("掩膜画布")}
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%", touchAction: "none", cursor: "crosshair" }}
         onPointerDown={onPointerDown}
-        onPointerMove={(event) => { if (!ocr && lastPoint.current) paint(pointerPoint(event)); }}
-        onPointerUp={() => { lastPoint.current = null; }}
-        onLostPointerCapture={() => { lastPoint.current = null; }}
+        onPointerMove={movePointer}
+        onPointerUp={(event) => finishPointer(event, true)}
+        onPointerCancel={(event) => finishPointer(event, false)}
+        onLostPointerCapture={(event) => finishPointer(event, false)}
       />
     </div>
   );
@@ -544,11 +659,29 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
         setVertex(null);
         setDrawingBox(!drawingBox);
       }}>{drawingBox ? t("取消画框") : t("新增四点框")}</Button>
-      {drawingBox && <span>{t("按左上、右上、右下、左下顺序点四个角")} ({points.length}/4)</span>}
-      {regions.map((region, i) => (
-        <div key={i} onFocus={() => setSelected(i)} style={{ marginBottom: 8 }}>
-          <Input value={region.transcription} disabled={working} placeholder={t("识别文本")}
-            onChange={(event) => editRegion(i, { transcription: event.target.value })} />
+      {drawingBox ? <span>{t("按左上、右上、右下、左下顺序点四个角")} ({points.length}/4)</span>
+        : regions.length > 0 && <span className="dim">{t("拖动角点调整四点框，拖动框内可整体移动。")}</span>}
+      {image && regions.map((region, i) => (
+        <div className="ocr-region-row" key={i} onFocus={() => setSelected(i)}>
+          <div className="ocr-region-text">
+            <span className="dim">{i + 1}</span>
+            <Input value={region.transcription} disabled={working} placeholder={t("识别文本")}
+              aria-label={t("第 {n} 个框的识别文字", { n: i + 1 })}
+              onChange={(event) => editRegion(i, { transcription: event.target.value })} />
+            <Button loading={recognizing === i} disabled={!configured || drawingBox || vertex != null || (working && recognizing !== i)}
+              aria-label={t("重新识别第 {n} 个框", { n: i + 1 })} onClick={() => recognizeRegion(i)}>
+              {t("重新识别")}
+            </Button>
+          </div>
+          <div className="ocr-region-crop-tools">
+            <span className="dim">{t("OCR 裁剪图")}</span>
+            <Button size="small" disabled={working || drawingBox} onClick={() => {
+              const [a, b, c, d] = region.points;
+              setVertex(null);
+              editRegion(i, { points: [c, d, a, b] });
+            }}>{t("旋转 180°")}</Button>
+          </div>
+          <OcrCropPreview imageId={image.id} points={region.points} index={i} />
           <Checkbox checked={region.difficult} disabled={working}
             onChange={(event) => editRegion(i, { difficult: event.target.checked })}>{t("难例")}</Checkbox>
           <Button size="small" danger type="link" disabled={working} onClick={() => {
@@ -719,7 +852,7 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
           pending={queue.filter((item) => item.status === "todo").length} busy={working} onFilter={changeFilter} onSelect={goTo} />
       )}
       <Modal title={t("配置 ONNX 模型")} open={editingModel} onCancel={() => setEditingModel(false)}
-        onOk={saveModel} okButtonProps={{ disabled: !model.model }}>
+        onOk={saveModel} okButtonProps={{ disabled: !canSaveModel }}>
         <Form layout="vertical">
           <Form.Item label={ocr ? t("识别 ONNX（CTC）") : t("语义分割 ONNX")}>
             <Button onClick={() => pick("model")}>{t("选择文件")}</Button>
@@ -727,11 +860,31 @@ export default function PixelTextAnnotate({ project }: { project: ProjectInfo })
           </Form.Item>
           {ocr ? (
             <>
-              <Form.Item label={t("定位 ONNX（DB，可选）")}>
-                <Space><Button onClick={() => pick("detector")}>{t("选择文件")}</Button>
-                  {model.detector && <Button onClick={() => setModel({ ...model, detector: "" })}>{t("清除")}</Button>}</Space>
-                <div className="dim">{model.detector || t("整图识别")}</div>
+              <Form.Item label={t("定位方式")}>
+                <Select aria-label={t("定位方式")} value={localization}
+                  onChange={(detector_type: OcrDetector) => setModel((current) => ({ ...current, detector_type, detector: "" }))}
+                  options={[
+                    { value: "whole", label: t("整图识别") },
+                    { value: "db", label: t("DB 文字定位") },
+                    { value: "yolo_detect", label: t("YOLO 目标检测") },
+                    { value: "yolo_segment", label: t("YOLO 实例分割") },
+                  ]} />
               </Form.Item>
+              {localization !== "whole" && (
+                <Form.Item label={t("定位 ONNX")} extra={localization === "yolo_segment"
+                  ? t("按每个实例掩膜的最小外接旋转矩形裁剪，再识别文字。")
+                  : localization === "yolo_detect" ? t("按每个检测框裁剪，再识别文字。") : undefined}>
+                  <Button onClick={() => pick("detector")}>{t("选择文件")}</Button>
+                  <div className="dim" style={{ overflowWrap: "anywhere" }}>{model.detector}</div>
+                </Form.Item>
+              )}
+              {yolo && (
+                <Form.Item label={t("定位置信度阈值")}>
+                  <InputNumber aria-label={t("定位置信度阈值")} min={0.01} max={1} step={0.05}
+                    value={model.detector_confidence ?? 0.25}
+                    onChange={(value) => setModel({ ...model, detector_confidence: value ?? 0.25 })} />
+                </Form.Item>
+              )}
               <Form.Item label={t("字符字典")}>
                 <Button onClick={() => pick("dictionary")}>{t("选择文件")}</Button>
                 <div className="dim">{model.dictionary}</div>

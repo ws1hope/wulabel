@@ -111,7 +111,9 @@ def inspect_session(sess) -> dict:
         nm = _dim(shapes[1][1], 32)
         if nc and a == 4 + nc + nm:
             kind = "yolov8"
-        elif b == 6 + nm or (not nc and a and b and a > b):
+        elif nc and b == 5 + nc + nm and (b != 6 + nm or a > 1000 or "YOLOv5" in desc):
+            kind = "yolov5"
+        elif b == 6 + nm:
             kind, note = "yolo_e2e", "e2e"
         else:
             kind = "yolov8"
@@ -136,7 +138,7 @@ def inspect_session(sess) -> dict:
             kind, nc = "rtdetr", nc or max(b - 4, 0)
         elif nc and a == 4 + nc:
             kind = "yolov8"
-        elif b == 6 and a and a <= 1000:
+        elif b == 6 and a <= 1000 and "YOLOv5" not in desc:
             kind, note = "yolo_e2e", "e2e"
         elif a and b and a < b:
             kind, nc = "yolov8", nc or a - 4
@@ -207,6 +209,17 @@ def mask_to_poly(mask: np.ndarray, thresh: float = 0.5, min_area: float = 4) -> 
     return [float(v) for p in pts for v in p]
 
 
+def mask_to_quad(mask: np.ndarray) -> list[float]:
+    """Return the minimum-area rectangle enclosing all parts of one instance."""
+    pixels = cv2.findNonZero((mask > .5).astype(np.uint8))
+    if pixels is None or len(pixels) < 4:
+        return []
+    rect = cv2.minAreaRect(pixels)
+    if min(rect[1]) < 1:
+        return []
+    return cv2.boxPoints(rect).ravel().tolist()
+
+
 def _sigmoid(x):
     return 1.0 / (1.0 + np.exp(-x))
 
@@ -231,6 +244,8 @@ class OnnxModel:
         self.max_side = max_side
         inp = self.sess.get_inputs()[0]
         self.input = inp.name
+        self.yolo_width = _dim(inp.shape[-1]) or self.size
+        self.yolo_height = _dim(inp.shape[-2]) or self.size
         self.out_names = [o.name for o in self.sess.get_outputs()]
         # Wulabel 动态尺寸模型的输入是 [3, H, W]，没有 batch 维
         self.no_batch = self.kind == "wulabel" and len(inp.shape) == 3
@@ -244,19 +259,19 @@ class OnnxModel:
     def _run(self, x: np.ndarray) -> list:
         return self.sess.run(None, {self.input: np.ascontiguousarray(x, dtype=np.float32)})
 
-    def _letterbox(self, rgb: np.ndarray, center: bool):
+    def _letterbox(self, rgb: np.ndarray, center: bool, size: tuple[int, int] | None = None):
         h, w = rgb.shape[:2]
-        s = self.size
-        r = min(s / w, s / h)
+        width, height = size or (self.size, self.size)
+        r = min(width / w, height / h)
         nw, nh = max(1, round(w * r)), max(1, round(h * r))
-        canvas = np.full((s, s, 3), 114, dtype=np.uint8)
-        px, py = ((s - nw) // 2, (s - nh) // 2) if center else (0, 0)
+        canvas = np.full((height, width, 3), 114, dtype=np.uint8)
+        px, py = ((width - nw) // 2, (height - nh) // 2) if center else (0, 0)
         canvas[py:py + nh, px:px + nw] = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
         return canvas.astype(np.float32), r, px, py
 
     # ---------- 入口 ----------
 
-    def predict(self, rgb: np.ndarray, conf: float = 0.25) -> list[dict]:
+    def predict(self, rgb: np.ndarray, conf: float = 0.25, *, mask_quad: bool = False) -> list[dict]:
         """rgb：H×W×3 的 uint8 数组（RGB 顺序）"""
         if rgb.ndim == 2:
             rgb = np.stack([rgb] * 3, -1)
@@ -267,7 +282,7 @@ class OnnxModel:
             return self._wulabel(rgb, conf)
         if self.kind in ("rtdetr", "detr"):
             return self._detr(rgb, conf)
-        return self._yolo(rgb, conf)
+        return self._yolo(rgb, conf, mask_quad)
 
     # ---------- 分类 ----------
 
@@ -365,11 +380,11 @@ class OnnxModel:
 
     # ---------- YOLO 系 ----------
 
-    def _yolo(self, rgb: np.ndarray, conf: float) -> list[dict]:
+    def _yolo(self, rgb: np.ndarray, conf: float, mask_quad: bool) -> list[dict]:
         h, w = rgb.shape[:2]
         k = self.kind
         yolox = k == "yolox"
-        arr, r, px, py = self._letterbox(rgb, center=not yolox)
+        arr, r, px, py = self._letterbox(rgb, center=not yolox, size=(self.yolo_width, self.yolo_height))
         x = arr[:, :, ::-1].transpose(2, 0, 1) if yolox else arr.transpose(2, 0, 1) / 255.0  # YOLOX：BGR、0~255
         outs = self._run(x[None])
         o = np.asarray(outs[0])[0]
@@ -399,7 +414,10 @@ class OnnxModel:
             else:
                 if yolox:
                     o = self._yolox_decode(o)
-                xywh, sc_all = o[:, :4], o[:, 5:] * o[:, 4:5]
+                class_end = o.shape[1] - nm
+                xywh, sc_all = o[:, :4], o[:, 5:class_end] * o[:, 4:5]
+                if nm:
+                    extra = o[:, class_end:]
             cls = sc_all.argmax(1)
             score = sc_all.max(1)
             m = score >= conf
@@ -431,16 +449,18 @@ class OnnxModel:
                 continue
             d = {"cls": int(cls[i]), "score": float(score[i]), "box": [float(v) for v in b]}
             if proto is not None and extra is not None:
-                d["polygon"] = self._mask_poly(extra[i], proto, lb[i], b)
+                # Remove letterbox padding before mapping the mask into the source image.
+                mask_box = np.clip(lb[i], [px, py, px, py], [px + w * r, py + h * r] * 2)
+                d["quad" if mask_quad else "polygon"] = self._mask_geometry(extra[i], proto, mask_box, b, mask_quad)
             if nk and extra is not None:
                 d["keypoints"] = self._kpts(extra[i], r, px, py, w, h)
             out.append(d)
         return out
 
-    def _mask_poly(self, coef: np.ndarray, proto: np.ndarray, lb: np.ndarray, box: np.ndarray) -> list[float]:
+    def _mask_geometry(self, coef: np.ndarray, proto: np.ndarray, lb: np.ndarray, box: np.ndarray, quad: bool) -> list[float]:
         """掩膜系数 × 原型 → 目标框范围内的掩膜 → 原图上的多边形"""
         nm, mh, mw = proto.shape
-        sx, sy = mw / self.size, mh / self.size
+        sx, sy = mw / self.yolo_width, mh / self.yolo_height
         x0, y0 = max(0, int(np.floor(lb[0] * sx))), max(0, int(np.floor(lb[1] * sy)))
         x1, y1 = min(mw, int(np.ceil(lb[2] * sx))), min(mh, int(np.ceil(lb[3] * sy)))
         if x1 <= x0 or y1 <= y0:
@@ -448,8 +468,8 @@ class OnnxModel:
         crop = _sigmoid(coef[:nm] @ proto[:, y0:y1, x0:x1].reshape(nm, -1)).reshape(y1 - y0, x1 - x0)
         bw, bh = max(1, int(round(box[2] - box[0]))), max(1, int(round(box[3] - box[1])))
         up = cv2.resize(crop.astype(np.float32), (bw, bh), interpolation=cv2.INTER_LINEAR)
-        poly = mask_to_poly(up)
-        return [v + (float(box[0]) if j % 2 == 0 else float(box[1])) for j, v in enumerate(poly)]
+        points = mask_to_quad(up) if quad else mask_to_poly(up)
+        return [v + float(box[j % 2]) for j, v in enumerate(points)]
 
     def _kpts(self, raw: np.ndarray, r: float, px: int, py: int, w: int, h: int) -> list[float]:
         k, dim = self.kpt_shape
@@ -466,13 +486,12 @@ class OnnxModel:
 
     def _yolox_decode(self, o: np.ndarray) -> np.ndarray:
         """YOLOX 官方导出默认不在模型里解码：输出是相对网格的偏移，这里按步长 8/16/32 解码。已经解码过的原样返回"""
-        s = self.size
         grids, strides = [], []
         for st in (8, 16, 32):
-            n = s // st
-            yv, xv = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+            nh, nw = self.yolo_height // st, self.yolo_width // st
+            yv, xv = np.meshgrid(np.arange(nh), np.arange(nw), indexing="ij")
             grids.append(np.stack([xv, yv], -1).reshape(-1, 2))
-            strides.append(np.full((n * n, 1), st))
+            strides.append(np.full((nh * nw, 1), st))
         grid = np.concatenate(grids).astype(np.float32)
         stride = np.concatenate(strides).astype(np.float32)
         if len(grid) != len(o) or np.abs(o[:, :2]).max() > 5:

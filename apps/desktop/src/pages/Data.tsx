@@ -12,6 +12,7 @@ import {
   ExportOutlined,
   FileImageOutlined,
   FolderAddOutlined,
+  FormOutlined,
   LinkOutlined,
   RollbackOutlined,
   SettingOutlined,
@@ -88,6 +89,7 @@ const isVideo = (p: string) => {
 
 export default function Data({ project }: { project: ProjectInfo }) {
   const review = useReview();
+  const ocr = project.task === "ocr";
   const { message, modal } = App.useApp();
   const refreshStats = useApp((s) => s.refreshStats);
   const annotateImage = useApp((s) => s.annotateImage);
@@ -162,7 +164,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
       const [result, lastImport, labels, importBatches] = await Promise.all([
         api.listImages(filter, (page - 1) * PAGE_SIZE, PAGE_SIZE, labelFilter, batchFilter),
         api.lastImport(),
-        api.listLabels(),
+        ocr ? [] : api.listLabels(),
         api.listImportBatches(),
       ]);
       if (!isCurrent()) return;
@@ -186,7 +188,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
     } catch (e) {
       if (isCurrent()) message.error(errText(e));
     }
-  }, [filter, page, labelFilter, batchFilter, setActiveBatch, project.path, message]);
+  }, [filter, page, labelFilter, batchFilter, setActiveBatch, project.path, ocr, message]);
 
   const changeBatch = useCallback((batch: number | null) => {
     if (useApp.getState().project?.path !== project.path || useApp.getState().activeBatch === batch) return;
@@ -1005,6 +1007,7 @@ export default function Data({ project }: { project: ProjectInfo }) {
       </div>
 
       {!empty &&
+        !ocr &&
         labelsLoaded &&
         (labelList.length === 0 ? (
           <Alert
@@ -1060,6 +1063,11 @@ export default function Data({ project }: { project: ProjectInfo }) {
         <div className="row" style={{ gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
           <strong>{t("子项目")}</strong>
           <ProjectBatchSelect batches={batches} value={batchFilter} onChange={changeBatch} />
+          {ocr && (
+            <Button type="primary" icon={<FormOutlined />} onClick={() => setAppPage("annotate")}>
+              {t("开始标注")}
+            </Button>
+          )}
           {active && <Button onClick={() => setBatchName(projectBatchName(active))}>{t("重命名")}</Button>}
         </div>
       )}
@@ -1093,24 +1101,26 @@ export default function Data({ project }: { project: ProjectInfo }) {
           <div className="row" style={{ marginBottom: 12, justifyContent: "space-between" }}>
             <div className="row" style={{ gap: 8 }}>
               <Segmented value={filter} options={review ? FILTERS : SOLO_FILTERS} onChange={(v) => switchFilter(v as string)} />
-              <Select
-                style={{ minWidth: 160 }}
-                allowClear
-                showSearch
-                optionFilterProp="label"
-                placeholder={t("全部类别")}
-                value={labelFilter ?? undefined}
-                onChange={(v) => {
-                  setLabelFilter(v ?? null);
-                  setPage(1);
-                }}
-                options={[
-                  ...labelList.map((l) => ({ value: l.id, label: l.name })),
-                  { value: -2, label: t("有预标注还没确认的") },
-                  { value: -1, label: t("没有任何标注的") },
-                ]}
-              />
-              {(labelFilter != null || batchFilter != null) && total > 0 && !selecting && (
+              {!ocr && (
+                <Select
+                  style={{ minWidth: 160 }}
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  placeholder={t("全部类别")}
+                  value={labelFilter ?? undefined}
+                  onChange={(v) => {
+                    setLabelFilter(v ?? null);
+                    setPage(1);
+                  }}
+                  options={[
+                    ...labelList.map((l) => ({ value: l.id, label: l.name })),
+                    { value: -2, label: t("有预标注还没确认的") },
+                    { value: -1, label: t("没有任何标注的") },
+                  ]}
+                />
+              )}
+              {!ocr && (labelFilter != null || batchFilter != null) && total > 0 && !selecting && (
                 <Button size="small" type="primary" onClick={annotateFiltered}>
                   {t("去标注这批（{n} 张）", { n: total })}
                 </Button>

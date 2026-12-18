@@ -27,6 +27,7 @@ class Fake:
 def fake_model(kind, task, outputs, size=64, classes=("a", "b"), kpt=None):
     m = OnnxModel.__new__(OnnxModel)
     m.kind, m.task, m.size, m.classes = kind, task, size, list(classes)
+    m.yolo_width = m.yolo_height = size
     m.kpt_shape, m.multi, m.max_side, m.no_batch = kpt, False, None, False
     m.input, m.out_names, m.sess = "images", [f"output{i}" for i in range(len(outputs))], Fake(outputs)
     return m

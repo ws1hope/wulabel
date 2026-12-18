@@ -8,6 +8,7 @@ import { clearToken, connectLive, disconnectLive, getToken, listen, onAuthLost, 
 import Annotate from "./pages/Annotate";
 import Review from "./pages/Review";
 import { t } from "./i18n";
+import { AppBrand } from "./components/AppBrand";
 
 type Phase = "loading" | "login" | "app" | "closed";
 
@@ -57,7 +58,7 @@ export default function RemoteApp() {
       .shareInfo()
       .then((i) => {
         setInfo(i);
-        document.title = t("{project} · Wulabel 协作", { project: i.project });
+        document.title = t("{project} · 咪哆标注 协作", { project: i.project });
       })
       .catch(() => {});
     onAuthLost(() => logout(t("登录已失效，请重新登录")));
@@ -152,14 +153,12 @@ export default function RemoteApp() {
     return (
       <div className="remote-center">
         <div className="remote-login">
-          <div className="logo" style={{ fontSize: 20, marginBottom: 4 }}>
-            <b>◆</b> {t("Wulabel 协作")}
-          </div>
+          <AppBrand collaboration={t("协作")} />
           <div className="muted" style={{ marginBottom: 20 }}>
             {info ? (
               t("项目「{project}」· 发起人 {host}", { project: info.project, host: info.hostName })
             ) : (
-              t("连接发起人的 Wulabel…")
+              t("连接发起人的 咪哆标注…")
             )}
           </div>
           <Form layout="vertical" onFinish={submit} initialValues={{ remember: true }}>
@@ -177,7 +176,7 @@ export default function RemoteApp() {
             </Button>
           </Form>
           <div className="dim" style={{ fontSize: 12, marginTop: 16 }}>
-            {t("没有账号或忘了密码，请联系发起人在 Wulabel 的「协作」页添加或重设。")}
+            {t("没有账号或忘了密码，请联系发起人在 咪哆标注 的「协作」页添加或重设。")}
           </div>
         </div>
       </div>
@@ -192,9 +191,7 @@ export default function RemoteApp() {
   return (
     <div className="app remote">
       <header className="top">
-        <div className="logo">
-          <b>◆</b> Wulabel <span className="dim" style={{ fontSize: 11, fontWeight: 400, marginLeft: 6 }}>{t("协作")}</span>
-        </div>
+        <AppBrand collaboration={t("协作")} />
         <div className="crumb">
           {project?.name} <span className="dim">· {project ? taskName(project.task) : ""}</span>
         </div>

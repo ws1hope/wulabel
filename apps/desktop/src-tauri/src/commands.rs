@@ -289,6 +289,27 @@ pub async fn read_semantic_mask(state: State<'_, AppState>, image_id: i64, path:
 }
 
 #[tauri::command]
+pub async fn ocr_crop_preview(
+    state: State<'_, AppState>, image_id: i64, points: [[f64; 2]; 4],
+) -> AppResult<tauri::ipc::Response> {
+    let project = state.current()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::annotation_tasks::crop_preview(&project, image_id, points).map(tauri::ipc::Response::new)
+    }).await.map_err(|e| msg(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn recognize_ocr_crop(
+    app: AppHandle, state: State<'_, AppState>, image_id: i64, points: [[f64; 2]; 4],
+) -> AppResult<String> {
+    let project = state.current()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _busy = BusyGuard::new(&BUSY_PRELABEL);
+        crate::annotation_tasks::recognize_crop(&project, &app.state::<Runtime>(), image_id, points)
+    }).await.map_err(|e| msg(e.to_string()))?
+}
+
+#[tauri::command]
 pub async fn predict_annotations(app: AppHandle, state: State<'_, AppState>, image_id: Option<i64>, batch: Option<i64>) -> AppResult<crate::annotation_tasks::Prediction> {
     let project = state.current()?;
     tauri::async_runtime::spawn_blocking(move || {
